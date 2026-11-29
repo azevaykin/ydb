@@ -1074,6 +1074,25 @@ public:
         return (TDocId)CurDocId;
     }
 
+    struct TProbeSample {
+        bool Complete;
+        double Priority;
+        size_t Term;
+
+        auto operator<=>(const TProbeSample&) const = default;
+    };
+
+    TProbeSample Sample(size_t term) const {
+        if (this->ReadFinished) {
+            return {true, -static_cast<double>(Bytes), term};
+        }
+        // Static segments hold comparable numbers of IDs. More key space per
+        // segment suggests a sparser list. Unsigned subtraction also handles signed keys crossing zero.
+        using TUnsigned = std::make_unsigned_t<TDocId>;
+        const auto span = static_cast<TUnsigned>(ResumeMaxId) - static_cast<TUnsigned>(CurDocId);
+        return {false, static_cast<double>(span) / Rows, term};
+    }
+
     ui32 GetLeastDocFrequency() const override {
         return CurFreq;
     }
@@ -1465,6 +1484,9 @@ template <typename TDocId>
 class TCompactAndMergeAlgorithm : public IMergeAlgorithm<TDocId> {
     using TBase = IMergeAlgorithm<TDocId>;
     bool Finished = false;
+    bool SelectProbe;
+    TVector<size_t> ProbeTerms;
+    size_t ProbeBudget = 1024;
 
 protected:
     using TDocInfoPtr = typename TBase::TDocInfoPtr;
@@ -1508,10 +1530,44 @@ protected:
         }
     }
 
+private:
+    void SelectProbeTerms() {
+        TVector<typename TCompactTokenStream<TDocId>::TProbeSample> samples;
+        samples.reserve(Streams.size());
+        for (size_t term = 0; term < Streams.size(); ++term) {
+            const auto& stream = static_cast<const TCompactTokenStream<TDocId>&>(*Streams[term]);
+            samples.push_back(stream.Sample(term));
+        }
+        Sort(samples, std::greater<>{});
+        // Prefer the smallest complete lists, or two lists that cover substantially
+        // more key space per segment than the densest one. If all fit, use them all.
+        if (!samples.back().Complete && (samples[1].Complete || samples[1].Priority > 4 * std::max(1.0, samples.back().Priority))) {
+            ProbeTerms = {samples[0].Term, samples[1].Term};
+        }
+    }
+
+    std::vector<TDocInfoPtr> ReadMatches(const auto& terms, size_t maxMatches) {
+        std::vector<TDocInfoPtr> matches;
+        while (!Finished && matches.size() < maxMatches) {
+            const auto match = FindIntersection(terms, Finished);
+            if (!match) {
+                break;
+            }
+            matches.emplace_back(MakeIntrusive<TDocumentInfo<TDocId>>(*match));
+            for (size_t term : terms) {
+                if (!AdvancePosting(term, Finished) && Finished) {
+                    break;
+                }
+            }
+        }
+        return matches;
+    }
+
 public:
     TCompactAndMergeAlgorithm(std::vector<std::unique_ptr<TTokenStream<TDocId>>>&& streams,
-        const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes)
+        const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes, bool selectProbe = false)
         : TBase(std::move(streams), std::numeric_limits<ui64>::max(), false, keyColumnTypes)
+        , SelectProbe(selectProbe)
     {}
 
     void AddResult(ui64 term, std::unique_ptr<TEvDataShard::TEvReadResult> msg) override {
@@ -1528,21 +1584,24 @@ public:
     }
 
     std::vector<TDocInfoPtr> FindMatches(size_t maxMatches) override {
-        const auto terms = xrange(Streams.size());
-        std::vector<TDocInfoPtr> matches;
-        while (!Finished && matches.size() < maxMatches) {
-            const auto match = FindIntersection(terms, Finished);
-            if (!match) {
-                break;
+        if (SelectProbe && !Finished) {
+            if (AnyOf(Streams, [](const auto& stream) { return !stream->GetUnprocessedDocumentCount(); })) {
+                return {};
             }
-            matches.emplace_back(MakeIntrusive<TDocumentInfo<TDocId>>(*match));
-            for (size_t term : terms) {
-                if (!AdvancePosting(term, Finished) && Finished) {
-                    break;
-                }
-            }
+            SelectProbeTerms();
+            SelectProbe = false;
         }
-        return matches;
+        if (!ProbeTerms.empty()) {
+            // The residual checks every candidate. If the pair is dense, resume the
+            // full intersection beyond the last ID emitted by the pair.
+            auto matches = ReadMatches(ProbeTerms, std::min(maxMatches, ProbeBudget));
+            ProbeBudget -= matches.size();
+            if (!ProbeBudget) {
+                ProbeTerms.clear();
+            }
+            return matches;
+        }
+        return ReadMatches(xrange(Streams.size()), maxMatches);
     }
 };
 
@@ -3199,7 +3258,14 @@ private:
             branches = DisjointRegexBranches(RegexPatterns, streams.size());
         }
         if (strictAnd && compactUnscored) {
-            MergeAlgo = std::make_unique<TCompactAndMergeAlgorithm<TDocId>>(std::move(streams), MainTableReader->GetKeyColumnTypes());
+            const auto& queries = Settings->GetQuerySettings().GetPatternQueries();
+            using TPattern = NKqpProto::TKqpFullTextSource::TKqpQuerySettings::TPatternQuery;
+            // A single regex with many required grams always retains its SQL matcher.
+            const bool probe = Limit <= 0 && Words.size() >= 8 && queries.size() == 1 && queries.Get(0).GetMode() == TPattern::REGEX;
+            if (probe) {
+                InitialPostingReadBytes = 4_KB;
+            }
+            MergeAlgo = std::make_unique<TCompactAndMergeAlgorithm<TDocId>>(std::move(streams), MainTableReader->GetKeyColumnTypes(), probe);
         } else if (strictAnd) {
             MergeAlgo = std::make_unique<TAndOptimizedMergeAlgorithm<TDocId>>(
                 std::move(streams),

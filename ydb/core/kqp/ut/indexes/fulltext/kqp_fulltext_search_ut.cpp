@@ -3623,6 +3623,48 @@ Y_UNIT_TEST(CompactRegexPostingWindowWithOnlineUpdates) {
     }
 }
 
+Y_UNIT_TEST(CompactRegexRarePostingCandidates) {
+    const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
+    Y_DEFER { NDataShard::gFulltextMaxSegment = oldMaxSegment; };
+    NDataShard::gFulltextMaxSegment = 256;
+    auto kikimr = Kikimr(CompactRegexFlags());
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    ExecOk(db, R"sql(
+        $rows = ListMap(ListFromRange(1ul, 8193ul), ($k) -> (AsStruct($k AS Key,
+            IF($k <= 1400ul, "mnU nUV "u, "abc bcd cde def efg fgh ghi hij ijk jkl klm lmn "u)
+            || CASE
+                WHEN $k = 5ul THEN "mnQ nQX"u
+                WHEN $k IN (7ul, 8192ul) THEN "abcdefghijklmnQX"u
+                WHEN $k = 8191ul THEN "abcdefghijklmnUV"u
+                ELSE ""u
+            END AS Text)));
+        UPSERT INTO Texts SELECT * FROM AS_TABLE($rows);
+    )sql");
+    AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = false});
+    ExecOk(db, R"sql(
+        DELETE FROM Texts WHERE Key = 7ul;
+        UPSERT INTO Texts (Key, Text) VALUES (8200ul, "abcdefghijklmnQX");
+    )sql");
+
+    const auto check = [&](const char* pattern, const TString& expected, ui64 reads) {
+        const auto params = TParamsBuilder().AddParam("$p").Utf8(pattern).Build().Build();
+        const auto result = db.ExecuteQuery(R"sql(
+            DECLARE $p AS Utf8;
+            SELECT Key FROM Texts VIEW fulltext_idx WHERE Text REGEXP $p ORDER BY Key;
+        )sql", NQuery::TTxControl::NoTx(), params, NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic))
+            .ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), pattern);
+        AssertTableStats(result, "/Root/Texts", {.ExpectedReads = reads});
+    };
+    // Key 5 passes both rare postings but fails the regex. Key 7 was deleted and 8200 was inserted online.
+    check("abcdefghijklmnQX", "[[[8192u]];[[8200u]]]", 3);
+    // After 1024 false positives the full intersection must still find the later match.
+    check("abcdefghijklmnUV", "[[[8191u]]]", 1025);
+    check("abcdefghijklmnZZ", "[]", 0);
+}
+
 Y_UNIT_TEST(RegexAlternationPostingBatches) {
     const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
     const auto oldRead = GetDefaultReadSettings();
