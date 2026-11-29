@@ -108,6 +108,7 @@ constexpr double B_FACTOR_DEFAULT = 0.75;
 constexpr double EPSILON = 1e-6;
 
 ui32 gFulltextPostingReadMaxBytesWithLimit = 1 << 20;
+constexpr ui32 InitialRegexPostingReadBytes = 64_KB;
 
 // Sentinel column index used in ResultCellIndices to indicate that the column
 // should be filled with the computed BM25 relevance score rather than a table cell.
@@ -2346,7 +2347,7 @@ public:
 
     // Send a TEvRead request to the target shard via PipeCache, tracking
     // the read in our internal maps. Creates a pipe on first contact with a shard.
-    void SendEvRead(ui64 shardId, std::unique_ptr<TEvDataShard::TEvRead>& request, TReadInfo readInfo) {
+    void SendEvRead(ui64 shardId, std::unique_ptr<TEvDataShard::TEvRead>& request, TReadInfo readInfo, ui32 initialMaxBytes = 0) {
         auto& record = request->Record;
         auto readId = request->Record.GetReadId();
         const bool needToCreatePipe = PipesCreated.insert(shardId).second;
@@ -2354,6 +2355,9 @@ public:
         // Remember the quota to restore it on every ack
         readInfo.MaxRows = record.GetMaxRows();
         readInfo.MaxBytes = record.GetMaxBytes();
+        if (initialMaxBytes) {
+            record.SetMaxBytes(std::min(initialMaxBytes, readInfo.MaxBytes));
+        }
 
         YDB_LOG_DEBUG("Sending EvRead request from full text source",
             {"logPrefix", this->LogPrefix},
@@ -2807,6 +2811,7 @@ private:
     TReadItemsQueue<TDocInfoPtr> DocsReadingQueue;         // Docs table + main table reads
     TVector<TWordStatePtr> Words;                          // Tokenized query terms
     TVector<TRegexPostingExpr> RegexPatterns;
+    ui32 InitialPostingReadBytes = 0;
 
     // Merge algorithm.
     std::unique_ptr<TMergeAlgo> MergeAlgo;
@@ -2865,6 +2870,10 @@ private:
                     if (!IndexTableReader->GetIsCompact()) {
                         RuntimeError("Regex full-text search requires a compact index", NYql::NDqProto::StatusIds::BAD_REQUEST);
                         return false;
+                    }
+                    if (!MainTableReader->GetWithRelevance()) {
+                        // A residual regex may satisfy a downstream LIMIT from the first posting segments.
+                        InitialPostingReadBytes = InitialRegexPostingReadBytes;
                     }
                     auto candidates = NFulltext::BuildRegexCandidates(query.GetPattern(), column.analyzers());
                     using EOp = NFulltext::TRegexCandidates::EOp;
@@ -3116,7 +3125,7 @@ private:
         auto [shardId, ev] = word->ScheduleNextRead(readId);
         if (ev) {
             word->PendingRead = true;
-            ReadsState.SendEvRead(shardId, ev, TReadInfo{EReadKind_Word, word->WordIndex, shardId});
+            ReadsState.SendEvRead(shardId, ev, TReadInfo{EReadKind_Word, word->WordIndex, shardId}, InitialPostingReadBytes);
             return true;
         }
 
