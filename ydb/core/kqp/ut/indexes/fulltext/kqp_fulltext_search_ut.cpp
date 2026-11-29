@@ -3913,6 +3913,117 @@ Y_UNIT_TEST(NgramScanFallback) {
     }
 }
 
+Y_UNIT_TEST(RegexOrderedPrimaryKeyLimit) {
+    NKikimrConfig::TFeatureFlags flags;
+    flags.SetEnableFulltextIndex(true);
+    flags.SetEnableFulltextRegex(true);
+    flags.SetEnableCompactFulltextIndex(true);
+    auto settings = TKikimrSettings().SetFeatureFlags(flags).SetUseRealThreads(false);
+    settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+    settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+    TKikimrRunner kikimr(settings);
+    auto db = kikimr.GetQueryClient();
+    auto& server = kikimr.GetTestServer();
+    auto& runtime = *server.GetRuntime();
+    kikimr.RunCall([&] {
+        const auto create = db.ExecuteQuery(R"sql(
+            CREATE TABLE `/Root/Texts` (Key Uint64, Text Utf8, Visible Bool, PRIMARY KEY (Key))
+            WITH (PARTITION_AT_KEYS = (2, 3));
+        )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        const auto seed = db.ExecuteQuery(R"sql(
+            UPSERT INTO `/Root/Texts` (Key, Text, Visible) VALUES
+                (1, "cob oba bal alt", true), (2, "cobalt", true), (3, "cobalt", false), (4, "cobalt", true);
+            $tail = ListMap(ListFromRange(5ul, 1029ul), ($key) -> (
+                AsStruct($key AS Key, "cobalt"u AS Text, true AS Visible)
+            ));
+            UPSERT INTO `/Root/Texts` SELECT * FROM AS_TABLE($tail);
+        )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+        AddIndexNGram(db);
+    });
+
+    const auto query = [&](TStringBuf view, TStringBuf pattern, TStringBuf limit) {
+        const auto sql = TStringBuilder() << "SELECT Key FROM `/Root/Texts` VIEW " << view
+            << " WHERE Text REGEXP '" << pattern << "' AND Visible ORDER BY Key " << limit << ";";
+        return kikimr.RunInThreadPool([&, sql = TString(sql)] {
+            auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        });
+    };
+    const TString postingTable = TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable;
+    // Key 2 matches on its own shard. Deliver key 3 first and keep key 2's response
+    // until the source has had a chance to request more candidates.
+    const auto shards = GetTableShards(&server, runtime.AllocateEdgeActor(), "/Root/Texts");
+    UNIT_ASSERT_VALUES_EQUAL(shards.size(), 3);
+    TActorId source;
+    ui64 lowerRead = 0, higherRead = 0, higherRows = 0;
+    auto requests = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+        const auto& forward = *ev->Get();
+        if (forward.Ev->Type() == TEvDataShard::TEvRead::EventType &&
+            (forward.TabletId == shards[1] || forward.TabletId == shards[2])) {
+            source = ev->Sender;
+            const auto& read = *static_cast<const TEvDataShard::TEvRead*>(forward.Ev.Get());
+            (forward.TabletId == shards[1] ? lowerRead : higherRead) = read.Record.GetReadId();
+        }
+    });
+    NActors::TBlockEvents<TEvDataShard::TEvReadResult> delayed(runtime, [&](const auto& ev) {
+        if (ev->Recipient != source) {
+            return false;
+        }
+        const auto& msg = *ev->Get();
+        if (msg.Record.GetReadId() == higherRead) {
+            higherRows += msg.GetRowsCount();
+        }
+        return msg.Record.GetReadId() == lowerRead;
+    });
+    auto pending = query("fulltext_idx", "cobalt", "LIMIT 2");
+    runtime.WaitFor("higher key returned while key 2 is delayed",
+        [&] { return !delayed.empty() && higherRows; }, TDuration::Minutes(1));
+    runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(higherRows, 1u); // Key 3 cannot pass the delayed key and free another lookup slot.
+    delayed.Stop().Unblock();
+    requests.Remove();
+    const auto result = runtime.WaitFuture(pending);
+    const auto primary = runtime.WaitFuture(query("PRIMARY KEY", "cobalt", "LIMIT 2"));
+    CompareYson("[[[2u]];[[4u]]]", FormatResultSetYson(primary.GetResultSet(0)));
+    CompareYson(FormatResultSetYson(primary.GetResultSet(0)), FormatResultSetYson(result.GetResultSet(0)));
+
+    ui64 sourceReads = 0;
+    ui64 postingReads = 0;
+    for (const auto& phase : TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
+        for (const auto& access : phase.table_access()) {
+            if (access.name() == "/Root/Texts") {
+                sourceReads += access.reads().rows();
+            } else if (access.name() == postingTable) {
+                postingReads += access.reads().rows();
+            }
+        }
+    }
+    UNIT_ASSERT_GT(postingReads, 0);
+    // Allow buffered lookups across shards. Fetching all matching rows would read the entire tail.
+    UNIT_ASSERT_LT(sourceReads, runtime.WaitFuture(query("fulltext_idx", "cobalt", "")).GetResultSet(0).RowsCount());
+
+    const auto fallback = runtime.WaitFuture(query("fulltext_idx", "b", "LIMIT 2"));
+    CompareYson("[[[1u]];[[2u]]]", FormatResultSetYson(fallback.GetResultSet(0)));
+    AssertTableStats(fallback, postingTable, {.ExpectedReads = 0});
+
+    const auto params = TParamsBuilder().AddParam("$p").String("cobalt").Build()
+        .AddParam("$n").Uint64(2).Build().Build();
+    const auto limited = kikimr.RunCall([&] {
+        return db.ExecuteQuery(R"sql(
+            DECLARE $p AS String;
+            DECLARE $n AS Uint64;
+            SELECT Key FROM `/Root/Texts` VIEW fulltext_idx
+            WHERE Text REGEXP $p AND Visible ORDER BY Key LIMIT $n;
+        )sql", NQuery::TTxControl::NoTx(), params).ExtractValueSync();
+    });
+    UNIT_ASSERT_C(limited.IsSuccess(), limited.GetIssues().ToString());
+    CompareYson(FormatResultSetYson(primary.GetResultSet(0)), FormatResultSetYson(limited.GetResultSet(0)));
+}
+
 Y_UNIT_TEST(FullTextLegacyMainTableCoverage) {
     auto kikimr = KikimrWithCompact(true, false);
     auto& runtime = *kikimr.GetTestServer().GetRuntime();

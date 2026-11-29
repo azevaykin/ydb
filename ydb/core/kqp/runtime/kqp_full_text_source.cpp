@@ -2558,6 +2558,7 @@ private:
     ui64 ProducedItemsCount = 0;                           // Rows already delivered to compute actor
     ui64 MatchedItemsCount = 0;                            // Includes pending lookups and buffered rows
     static constexpr ui64 MatchBatchSize = 256;
+    std::unique_ptr<std::deque<TDocInfoPtr>> OrderedCompactLookups;
     std::deque<TDocInfoPtr> ResultQueue;                   // Ready-to-deliver document rows
 
     TActorId PipeCacheId;  // Per-node pipe cache for datashard communication
@@ -2724,6 +2725,14 @@ private:
             const ui64 inFlight = MatchedItemsCount - ProducedItemsCount;
             YQL_ENSURE(inFlight <= MatchBatchSize);
             maxMatches = MatchBatchSize - inFlight;
+            if (OrderedCompactLookups) {
+                // Start with two small batches. If the filter still needs rows, resume normal read-ahead.
+                const ui64 batch = std::clamp<ui64>(Settings->GetOrderedReadLimitHint(), 1, MatchBatchSize);
+                if (ProducedItemsCount < 2 * batch) {
+                    YQL_ENSURE(inFlight <= batch);
+                    maxMatches = batch - inFlight;
+                }
+            }
             if (Limit > 0) {
                 YQL_ENSURE(MatchedItemsCount <= static_cast<ui64>(Limit));
                 maxMatches = std::min<ui64>(maxMatches, Limit - MatchedItemsCount);
@@ -2893,6 +2902,9 @@ private:
             return;
         }
 
+        if (OrderedCompactLookups) {
+            OrderedCompactLookups->insert(OrderedCompactLookups->end(), docInfos.begin(), docInfos.end());
+        }
         DocsReadingQueue.Enqueue(MainTableReader.Get(), EReadKind_Document, docInfos, 0);
         if (ReadsState.Empty()) {
             NotifyCA();
@@ -3073,6 +3085,11 @@ public:
 
         if (Settings->HasLimit() && Settings->GetLimit() > 0) {
             Limit = Settings->GetLimit();
+        }
+
+        if (IndexTableReader->GetIsCompact() && Settings->HasOrderedReadLimitHint()) {
+            YQL_ENSURE(!UseRowIdAsDocId && !MainTableReader->GetWithRelevance());
+            OrderedCompactLookups = std::make_unique<std::deque<TDocInfoPtr>>();
         }
 
         // Plain search with LIMIT likely needs only a few documents, so read in small batches.
@@ -3486,8 +3503,18 @@ public:
                 YQL_ENSURE(doc->DocumentNumId == row.at(0).AsValue<TDocId>(), "detected out of order document reading");
             }
             doc->AddRow(row);
-            ResultQueue.push_back(std::move(doc));
+            if (!OrderedCompactLookups) {
+                ResultQueue.push_back(std::move(doc));
+            }
             readItems.PopItem();
+        }
+
+        if (OrderedCompactLookups) {
+            // Replies can arrive out of order. Release only the ready prefix in posting order.
+            while (!OrderedCompactLookups->empty() && OrderedCompactLookups->front()->IsCovered(false)) {
+                ResultQueue.push_back(std::move(OrderedCompactLookups->front()));
+                OrderedCompactLookups->pop_front();
+            }
         }
 
         MainTableReader->RecvStats(rows, bytes);

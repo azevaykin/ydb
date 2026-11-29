@@ -961,6 +961,10 @@ private:
             op.Properties["ItemsLimit"] = GetExprStr(TExprBase(settings.ItemsLimit), true);
         }
 
+        if (settings.OrderedReadLimitHint) {
+            op.Properties["OrderedReadLimitHint"] = GetExprStr(TExprBase(settings.OrderedReadLimitHint), true);
+        }
+
         if (settings.SkipLimit) {
             op.Properties["SkipLimit"] = GetExprStr(TExprBase(settings.SkipLimit), true);
         }
