@@ -8,6 +8,7 @@
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/common/kqp_expr_helpers.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/library/yql/dq/opt/dq_opt_phy.h>
@@ -2272,6 +2273,11 @@ bool FloatingPointOrParameter(const TExprBase& exprBase) {
     return type && (type->GetSlot() == EDataSlot::Double || type->GetSlot() == EDataSlot::Float);
 }
 
+bool IsCompactFulltextIndex(const TIndexDescription& index) {
+    return index.Type == TIndexDescription::EType::GlobalFulltextCompact
+        || index.Type == TIndexDescription::EType::GlobalFulltextCompactRelevance;
+}
+
 TExprNode::TPtr BuildRegexPostfilter(TExprContext& ctx, TPositionHandle pos, TExprNode::TPtr pattern, TExprNode::TPtr text) {
     auto config = ctx.NewList(pos, {pattern, ctx.NewCallable(pos, "Null", {})});
     auto grep = ctx.NewCallable(pos, "Udf", {ctx.NewAtom(pos, "Re2.Grep"), config});
@@ -2950,6 +2956,53 @@ TMaybeNode<TExprBase> KqpPushLimitOverFullText(const NYql::NNodes::TExprBase& no
         node.Ref(), TCoTopSort::idx_Input, std::move(input));
 };
 
+TExprBase KqpOrderedLimitOverCompactRegex(const TExprBase& node, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx) {
+    const auto top = node.Cast<TCoTopBase>();
+    const auto filter = top.Input().Maybe<TCoFlatMapBase>();
+    const auto maybeRead = (filter ? filter.Cast().Input() : top.Input()).Maybe<TKqlReadTableFullTextIndex>();
+    if (!maybeRead) {
+        return node;
+    }
+    const auto read = maybeRead.Cast();
+    const auto& table = GetTableData(*kqpCtx.Tables, kqpCtx.Cluster, read.Table().Path());
+    const auto* index = table.Metadata->GetIndex(read.Index().Value()).second;
+    if (!index || !IsCompactFulltextIndex(*index) || table.Metadata->KeyColumnNames.size() != 1 ||
+        std::get<NKikimrSchemeOp::TFulltextIndexDescription>(index->SpecializedIndexDescription).GetUseRowIdAsDocId()) {
+        return node;
+    }
+    // A persisted streaming plan may resume on a node that does not honor the source ordering hint.
+    if (kqpCtx.UserRequestContext && kqpCtx.UserRequestContext->IsStreamingQuery) {
+        return node;
+    }
+    TMaybe<THashSet<TStringBuf>> passthrough;
+    if (GetSortDirection(top.SortDirections()) != ESortDirection::Forward ||
+        ExtractSortingKeys(top.KeySelectorLambda()).size() != 1 ||
+        (!top.Count().Maybe<TCoUint64>() && !top.Count().Maybe<TCoParameter>()) ||
+        (filter && !IsPassthroughFlatMap(filter.Cast(), &passthrough)) ||
+        !IsSortKeyPrimary(top.KeySelectorLambda(), table, passthrough) ||
+        AnyOf(read.Columns(), [](const TCoAtom& column) {
+            return column.Value() == NTableIndex::NFulltext::FullTextRelevanceColumn;
+        }) ||
+        !AnyOf(read.Query(), [](const TExprBase& query) {
+            const auto pattern = TryParseFulltextPatternQuery(query.Ptr());
+            return pattern && pattern->Mode == "REGEX";
+        })) {
+        return node;
+    }
+    auto settings = TKqpReadTableFullTextIndexSettings::Parse(read.Settings());
+    if (settings.ItemsLimit) {
+        return node;
+    }
+    // Preserve posting order through document lookups. Only count rows after all predicates pass.
+    settings.OrderedReadLimitHint = top.Count().Ptr();
+    TExprBase rows(ctx.ChangeChild(read.Ref(), TKqlReadTableFullTextIndex::idx_Settings,
+        settings.BuildNode(ctx, read.Pos()).Ptr()));
+    if (filter) {
+        rows = Build<TCoOrderedFlatMap>(ctx, filter.Cast().Pos()).Input(rows).Lambda(filter.Cast().Lambda()).Done();
+    }
+    return Build<TCoTake>(ctx, top.Pos()).Input(rows).Count(top.Count()).Done();
+}
+
 TVector<std::pair<TString, TExprNode::TPtr>> ExtractSeedPrefix(TReadMatch& read, TConstArrayRef<TString> prefixColumns)
 {
     // An equality predicate on a prefix (leading key) column is usually pushed into the index read
@@ -3163,8 +3216,7 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
     const auto& fulltextMetadataInfo = std::get<NKikimrSchemeOp::TFulltextIndexDescription>(indexDesc->SpecializedIndexDescription);
 
     TFulltextMatchContext matchContext;
-    matchContext.CompactIndex = indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompact
-        || indexDesc->Type == TIndexDescription::EType::GlobalFulltextCompactRelevance;
+    matchContext.CompactIndex = IsCompactFulltextIndex(*indexDesc);
     matchContext.Row = flatMap.Lambda().Args().Arg(0).Raw();
     YQL_ENSURE(fulltextMetadataInfo.GetSettings().columns_size() == 1);
     const auto& textColumn = fulltextMetadataInfo.GetSettings().columns(0);
@@ -3339,6 +3391,15 @@ TMaybeNode<TExprBase> KqpRewriteFlatMapOverFullTextMatch(const NYql::NNodes::TEx
         // The guards select the access path, not Extend: the index returns no rows without terms,
         // and the scan has empty ranges with terms. Both use the same query and analyzer.
         if (exactMatchers.empty()) {
+            if (compactRegex) {
+                // TopSortOverExtend can then limit each branch after the exact row filter.
+                const auto indexBranch = filterRows(indexRead);
+                const auto scanBranch = Build<TCoFlatMap>(ctx, read.Pos())
+                    .Input(scanInput)
+                    .Lambda(ctx.DeepCopyLambda(indexBranch.Lambda().Ref()))
+                    .Done();
+                return Build<TCoExtend>(ctx, node.Pos()).Add(indexBranch).Add(scanBranch).Done();
+            }
             input = Build<TCoExtend>(ctx, node.Pos()).Add(indexRead).Add(scanInput).Done();
         }
     }

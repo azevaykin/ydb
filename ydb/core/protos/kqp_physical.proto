@@ -544,6 +544,8 @@ message TKqpFullTextSource {
     optional TIndexTable UniqueIndexImplTable = 16;
 
     optional bool MainTableCovered = 17;
+    // Emit candidates in primary-key order. The limit bounds read-ahead until the residual filter accepts enough rows.
+    TKqpPhyValue OrderedReadLimitHint = 18;
 }
 
 message TKqpReadSampling {

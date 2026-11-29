@@ -136,6 +136,7 @@ public:
 struct TKqpReadTableFullTextIndexSettings: public TSortingOperator<ERequestSorting::NONE> {
 public:
     static constexpr TStringBuf ItemsLimitSettingName = "ItemsLimit";
+    static constexpr TStringBuf OrderedReadLimitHintSettingName = "OrderedReadLimitHint";
     static constexpr TStringBuf SkipLimitSettingName = "SkipLimit";
     static constexpr TStringBuf BFactorSettingName = "B";
     static constexpr TStringBuf K1FactorSettingName = "K1";
@@ -146,6 +147,7 @@ public:
     static constexpr TStringBuf PrefixColumnSettingName = "PrefixColumn";
 
     TExprNode::TPtr ItemsLimit;
+    TExprNode::TPtr OrderedReadLimitHint;
     TExprNode::TPtr SkipLimit;
     TExprNode::TPtr BFactor;
     TExprNode::TPtr K1Factor;

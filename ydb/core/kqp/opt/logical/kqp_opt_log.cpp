@@ -65,6 +65,7 @@ public:
         AddHandler(0, &TKqlUpsertRowsBase::Match, HNDL(ExcessUpsertInputColumns));
         AddHandler(0, &TCoTake::Match, HNDL(DropTakeOverLookupTable));
         AddHandler(0, &TCoTopBase::Match, HNDL(PushLimitOverFullText));
+        AddHandler(0, &TCoTopBase::Match, HNDL(OrderedLimitOverCompactRegex));
 
         AddHandler(0, &TKqlReadTableBase::Match, HNDL(ApplyExtractMembersToReadTable<false>));
         AddHandler(0, &TKqlReadTableRangesBase::Match, HNDL(ApplyExtractMembersToReadTable<false>));
@@ -430,6 +431,12 @@ protected:
         }
 
         DumpAppliedRule("PushLimitOverFullText", node.Ptr(), output.Cast().Ptr(), ctx);
+        return output;
+    }
+
+    TMaybeNode<TExprBase> OrderedLimitOverCompactRegex(TExprBase node, TExprContext& ctx) {
+        auto output = KqpOrderedLimitOverCompactRegex(node, ctx, KqpCtx);
+        DumpAppliedRule("OrderedLimitOverCompactRegex", node.Ptr(), output.Ptr(), ctx);
         return output;
     }
 

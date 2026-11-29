@@ -246,6 +246,9 @@ TKqpReadTableFullTextIndexSettings TKqpReadTableFullTextIndexSettings::Parse(con
         if (name == TKqpReadTableFullTextIndexSettings::ItemsLimitSettingName) {
             YQL_ENSURE(tuple.Value().IsValid());
             settings.ItemsLimit = tuple.Value().Cast().Ptr();
+        } else if (name == TKqpReadTableFullTextIndexSettings::OrderedReadLimitHintSettingName) {
+            YQL_ENSURE(tuple.Value().IsValid());
+            settings.OrderedReadLimitHint = tuple.Value().Cast().Ptr();
         } else if (name == TKqpReadTableFullTextIndexSettings::SkipLimitSettingName) {
             YQL_ENSURE(tuple.Value().IsValid());
             settings.SkipLimit = tuple.Value().Cast().Ptr();
@@ -284,6 +287,13 @@ TKqpReadTableFullTextIndexSettings TKqpReadTableFullTextIndexSettings::Parse(con
 NNodes::TCoNameValueTupleList TKqpReadTableFullTextIndexSettings::BuildNode(TExprContext& ctx, TPositionHandle pos) const {
     TVector<TCoNameValueTuple> settings;
     settings.reserve(2);
+
+    if (OrderedReadLimitHint) {
+        settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name().Build(OrderedReadLimitHintSettingName)
+            .Value(OrderedReadLimitHint)
+            .Done());
+    }
 
     if (ItemsLimit) {
         settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
