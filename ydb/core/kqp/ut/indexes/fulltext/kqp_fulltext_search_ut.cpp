@@ -4234,6 +4234,65 @@ Y_UNIT_TEST(SubstringSuggestRefs) {
     }
 }
 
+Y_UNIT_TEST(CompactFulltextAndStopsAtExhaustedPosting) {
+    const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
+    const auto oldRead = GetDefaultReadSettings();
+    const auto oldAck = GetDefaultReadAckSettings();
+    Y_DEFER {
+        NDataShard::gFulltextMaxSegment = oldMaxSegment;
+        SetDefaultReadSettings(oldRead->Record);
+        SetDefaultReadAckSettings(oldAck->Record);
+    };
+    NDataShard::gFulltextMaxSegment = 2;
+
+    auto kikimr = KikimrWithCompact(true, false);
+    auto& runtime = *kikimr.GetTestServer().GetRuntime();
+    auto db = kikimr.GetQueryClient();
+    kikimr.RunCall([&] {
+        CreateTexts(db);
+        const auto seed = db.ExecuteQuery(R"sql(
+            $rows = ListMap(ListFromRange(1ul, 33ul), ($key) -> (
+                AsStruct($key AS Key, IF($key = 1ul, "cat tag", "cat") AS Text)
+            ));
+            UPSERT INTO `/Root/Texts` SELECT * FROM AS_TABLE($rows);
+        )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+        AddIndexNGram(db);
+    });
+    SetDefaultIteratorQuotaSettings(1, 1024);
+
+    const auto postingShards = GetTableShards(&kikimr.GetTestServer(), runtime.AllocateEdgeActor(),
+        TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable);
+    UNIT_ASSERT_VALUES_EQUAL(postingShards.size(), 1);
+    ui32 postingAcks = 0;
+    auto observer = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+        const auto* forward = ev->Get();
+        if (forward->TabletId == postingShards.front() && forward->Ev->Type() == TEvDataShard::TEvReadAck::EventType) {
+            ++postingAcks;
+        }
+    });
+    const auto search = [&](const std::string& pattern) {
+        postingAcks = 0;
+        const auto result = kikimr.RunCall([&] {
+            const auto params = TParamsBuilder().AddParam("$p").String(pattern).Build().Build();
+            return db.ExecuteQuery(R"sql(
+                DECLARE $p AS String;
+                SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text LIKE $p;
+            )sql", NQuery::TTxControl::NoTx(), params).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result.GetResultSet(0);
+    };
+
+    UNIT_ASSERT_VALUES_EQUAL(search("%cat%").RowsCount(), 32);
+    UNIT_ASSERT_GT(postingAcks, 2);
+    UNIT_ASSERT_VALUES_EQUAL(search("%cat%qzx%").RowsCount(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(postingAcks, 0);
+    CompareYson("[[[1u]]]", FormatResultSetYson(search("%cat%tag%")));
+    // A one-row batch can require an ACK for each iterator before EOF is known.
+    UNIT_ASSERT_LE(postingAcks, 2);
+}
+
 Y_UNIT_TEST(FulltextMatchReadBatches) {
     const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
     const auto oldRead = GetDefaultReadSettings();
