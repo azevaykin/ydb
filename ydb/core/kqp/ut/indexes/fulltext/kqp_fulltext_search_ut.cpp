@@ -3509,6 +3509,71 @@ Y_UNIT_TEST(CompactExactRegexPosting) {
     check("Text REGEXP 'foo'", "[[5u]]", 5);
 }
 
+Y_UNIT_TEST(RegexAlternationPostingBatches) {
+    const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
+    const auto oldRead = GetDefaultReadSettings();
+    const auto oldAck = GetDefaultReadAckSettings();
+    Y_DEFER {
+        NDataShard::gFulltextMaxSegment = oldMaxSegment;
+        SetDefaultReadSettings(oldRead->Record);
+        SetDefaultReadAckSettings(oldAck->Record);
+    };
+    NDataShard::gFulltextMaxSegment = 2;
+    auto kikimr = Kikimr(CompactRegexFlags());
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    const auto seed = db.ExecuteQuery(R"sql(
+        UPSERT INTO `/Root/Texts` (Key, Text) VALUES
+            (1, "cobalt"), (2, "amber"), (3, "cobalt amber"), (4, "cob oba bal alt");
+        $tail = ListMap(ListFromRange(5ul, 133ul), ($key) -> (
+            AsStruct($key AS Key, IF($key IN (121ul, 122ul), "cob zen"u, "cob"u) AS Text)));
+        UPSERT INTO `/Root/Texts` SELECT * FROM AS_TABLE($tail);
+    )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+    AddIndexNGram(db);
+    SetDefaultIteratorQuotaSettings(1, 1024);
+
+    const auto query = [&](const std::string& pattern) {
+        const auto params = TParamsBuilder().AddParam("$p").String(pattern).Build().Build();
+        auto result = db.ExecuteQuery(R"sql(
+            DECLARE $p AS String;
+            SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text REGEXP $p ORDER BY Key;
+        )sql", NQuery::TTxControl::NoTx(), params, NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic))
+            .ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result;
+    };
+    const auto postingRows = [&](const auto& result) {
+        const TString postingTable = TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable;
+        ui64 rows = 0;
+        for (const auto& phase : TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
+            for (const auto& access : phase.table_access()) {
+                if (access.name() == postingTable) {
+                    rows += access.reads().rows();
+                }
+            }
+        }
+        return rows;
+    };
+    const auto common = query("cob");
+    UNIT_ASSERT_VALUES_EQUAL(common.GetResultSet(0).RowsCount(), 131);
+    const auto alternatives = query("cobalt|amber");
+    CompareYson("[[[1u]];[[2u]];[[3u]]]", FormatResultSetYson(alternatives.GetResultSet(0)));
+    // Both branches match key 3, while key 4 reaches the source-text check and fails it.
+    AssertTableStats(alternatives, "/Root/Texts", {.ExpectedReads = 4});
+    UNIT_ASSERT_GT(postingRows(alternatives), 0);
+    UNIT_ASSERT_LT(postingRows(alternatives), postingRows(common));
+    const auto shared = query("cobalt|cobweb");
+    CompareYson("[[[1u]];[[3u]]]", FormatResultSetYson(shared.GetResultSet(0)));
+
+    const auto absent = query("cob.*(?:qzx|xyz)");
+    UNIT_ASSERT_VALUES_EQUAL(absent.GetResultSet(0).RowsCount(), 0);
+    AssertTableStats(absent, "/Root/Texts", {.ExpectedReads = 0});
+    UNIT_ASSERT_LT(postingRows(absent), postingRows(common));
+    const auto late = query("cob.*(?:qzx|zen)");
+    CompareYson("[[[121u]];[[122u]]]", FormatResultSetYson(late.GetResultSet(0)));
+}
+
 Y_UNIT_TEST_TWIN(RegexOnLegacyFulltextIndex, Relevance) {
     auto flags = CompactRegexFlags();
     flags.SetEnableCompactFulltextIndex(false);
