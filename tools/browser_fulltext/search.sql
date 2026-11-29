@@ -1,55 +1,45 @@
--- A nonempty, case-sensitive literal on one source line.
-DECLARE $needle AS Utf8;
+DECLARE $needle AS Utf8?;
+DECLARE $regex AS Utf8?;
 
--- A 127-character overlap preserves every 128-character substring of a line.
-$probe = Unicode::Substring($needle, 0u, 128u);
-$whole_needle = Unicode::GetLength($needle) <= 128u;
+$input = Ensure($regex ?? $needle ?? ""u, ($regex IS NULL) != ($needle IS NULL), "Pass exactly one of $needle and $regex");
+$pattern = $regex ?? Udf(Re2::Escape)($input);
+$anchored = Re2::Capture(@@^(?:\^|\\A)?(?P<word>[[:alnum:]_# ]+)(?:\$|\\z)?$@@);
+$probe = CASE WHEN $regex IS NULL THEN Udf(Re2::Escape)(Unicode::Substring($input, 0u, 128u))
+    WHEN $input REGEXP @@[\^$]|\\[Az]@@ THEN $anchored($input).word ?? "" ELSE $input END;
 
--- Block IDs follow source order and are stored in the postings.
-$first_keys = SELECT block_id
-    FROM browser_source_blocks VIEW block_trigrams
-    WHERE FulltextMatch(text, $probe)
-    ORDER BY block_id LIMIT 20;
-
-$page = SELECT COUNT(*) AS key_count, AGGREGATE_LIST_DISTINCT(IF(String::Contains(text, $probe),
-        AsStruct(AsTuple(path, first_line) AS location))) AS hits
-    FROM browser_source_blocks WHERE block_id IN $first_keys;
-
--- A nonempty page below the limit contains every candidate. A full page is
--- enough when 20 distinct groups match the whole needle. An empty page may
--- mean the probe has no indexable trigram, so let LIKE handle that case.
-$verified_locations = SELECT IF(key_count > 0 AND
-    (key_count < 20 OR (ListLength(hits) = 20 AND $whole_needle)), hits) FROM $page;
-
--- Escape LIKE metacharacters so the fallback also searches for a literal.
-$literal = Unicode::ReplaceAll(Unicode::ReplaceAll(Unicode::ReplaceAll(
-    $probe, "!"u, "!!"u), "%"u, "!%"u), "_"u, "!_"u);
-$pattern = "%"u || $literal || "%"u;
-
-$matches = SELECT block_id FROM browser_source_blocks VIEW block_trigrams
-    WHERE text LIKE $pattern ESCAPE "!";
-$fallback = SELECT DISTINCT AsTuple(path, first_line) AS location
-    FROM browser_source_blocks WHERE block_id IN $matches
-    ORDER BY location LIMIT IF($verified_locations IS NOT NULL, 0ul,
-        IF($whole_needle, 20ul, NULL));
-
-$candidates = SELECT location FROM AS_TABLE(COALESCE($verified_locations, []))
-    UNION ALL SELECT location FROM $fallback;
-
-$groups = SELECT path, first_line, MIN(block_id) AS first_id,
-        AGGREGATE_LIST(AsTuple(block_id, text)) AS parts
-    FROM browser_source_blocks VIEW by_location WHERE (path, first_line) IN $candidates
-    GROUP BY path, first_line;
-
-$lines = ($parts, $first_id) -> {
-    $body = ($part) -> (IF($part.0 = $first_id, $part.1, Unicode::Substring($part.1, 127u)));
-    $text = Unicode::JoinFromList(ListMap(ListSort($parts), $body), ""u);
-    $normalized = Unicode::ReplaceAll($text, "\r\n"u, "\n"u);
-    RETURN ListEnumerate(Unicode::SplitToList($normalized, "\r\n"u, false));
+$hits = ($text) -> {
+    $lines = Unicode::SplitToList(Unicode::ReplaceAll($text, "\r\n"u, "\n"u), "\r\n"u, false);
+    $n = ListLength($lines) - IF(ListLast($lines) = ""u, 1ul, 0ul);
+    RETURN ListTake(ListFilter(ListEnumerate(ListTake($lines, $n)), ($line) -> ($line.1 REGEXP $pattern)), 20ul);
+};
+$match = ($text) -> ($text REGEXP $probe AND ($regex IS NULL OR $probe = $regex OR ListHasItems($hits($text))));
+$group_hits = ($parts) -> {
+    $ordered = ListSort($parts);
+    $tails = ListMap(ListSkip($ordered, 1), ($p) -> (Unicode::Substring($p.1, 127u)));
+    RETURN $hits(ListHead($ordered).1 || Unicode::JoinFromList($tails, ""u));
 };
 
-SELECT path, first_line + line.0 AS line_number, line.1 AS source_line
-FROM $groups FLATTEN LIST BY ($lines(parts, first_id) AS line)
-WHERE String::Contains(line.1, $needle)
-ORDER BY path, line_number
-LIMIT 20;
+-- Twenty candidate blocks can contain fewer than twenty distinct matching lines.
+$page = SELECT (path, first_line) AS loc FROM browser_source_blocks VIEW block_trigrams
+    WHERE $match(text) ORDER BY block_id LIMIT 20;
+$page_rows = (SELECT AGGREGATE_LIST(TableRow()) FROM $page) ?? [];
+$page_keys = SELECT loc FROM AS_TABLE($page_rows);
+$sample = SELECT (path, first_line) AS loc, ListLength($group_hits(AGGREGATE_LIST((block_id, text)))) AS matches
+    FROM browser_source_blocks VIEW by_location WHERE (path, first_line) IN $page_keys GROUP BY path, first_line;
+$cutoff = SELECT MAX(loc) FROM $sample HAVING SUM(matches) >= 20;
+$more = SELECT (path, first_line) AS loc FROM browser_source_blocks VIEW block_trigrams
+    WHERE $match(text) LIMIT IF(ListLength($page_rows) = 20 AND $cutoff IS NULL, NULL, 0ul);
+
+-- Include split groups when the regex could match across the overlap.
+$bounds = Re2::FindAndConsume(@@\{(?:[0-9]+,)?([0-9]+)\}@@);
+$width = ListFold($bounds($input), Unicode::GetLength($input), ($n, $w) ->
+    (MinOf(127ul, $w) * MaxOf(1u, CAST($n AS Uint32) ?? 127u)));
+$wide = $regex IS NOT NULL AND ($width > 126u OR $input REGEXP @@[*+]|\{[0-9]+,\}@@);
+$keys = SELECT (path, first_line) AS loc FROM browser_source_blocks VIEW by_location
+    WHERE $wide AND ($cutoff IS NULL OR (path, first_line) <= $cutoff) GROUP BY path, first_line HAVING COUNT(*) > 1
+    UNION ALL SELECT loc FROM $page_keys UNION ALL SELECT loc FROM $more;
+$found = SELECT path, first_line, $group_hits(AGGREGATE_LIST((block_id, text))) AS hits
+    FROM browser_source_blocks VIEW by_location WHERE (path, first_line) IN $keys GROUP BY path, first_line;
+SELECT path, first_line + hit.0 AS line_number, hit.1 AS source_line
+FROM $found FLATTEN LIST BY hits AS hit
+ORDER BY path, line_number LIMIT 20;

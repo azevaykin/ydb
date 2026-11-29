@@ -18,72 +18,11 @@
 
 ## Поиск
 
-SQL ищет подстроку с учётом регистра по индексу триграмм.
+[search.sql](search.sql) возвращает первые 20 совпавших строк в порядке пути и номера строки. Передайте один параметр — подстроку `$needle` или регулярное выражение RE2 `$regex`. Поиск подстроки учитывает регистр.
 
-Если запрос длиннее 128 символов, SQL отбирает блоки по первым 128 символам. Перекрытие в 127 символов гарантирует, что это начало целиком попадёт в один блок. Затем SQL собирает исходную строку и проверяет полную подстроку. Результат — до 20 совпавших строк с путями и номерами.
+SQL отбирает блоки по индексу `block_trigrams` с помощью `REGEXP`. Для подстроки длиннее 128 символов достаточно найти в блоке первые 128 символов благодаря перекрытию в 127 символов. Запрос собирает части исходной строки и проверяет её целиком.
 
-{% cut "SQL запрос для поиска" %}
-
--- A nonempty, case-sensitive literal on one source line.
-DECLARE $needle AS Utf8;
-
--- A 127-character overlap preserves every 128-character substring of a line.
-$probe = Unicode::Substring($needle, 0u, 128u);
-$whole_needle = Unicode::GetLength($needle) <= 128u;
-
--- Block IDs follow source order and are stored in the postings.
-$first_keys = SELECT block_id
-    FROM browser_source_blocks VIEW block_trigrams
-    WHERE FulltextMatch(text, $probe)
-    ORDER BY block_id LIMIT 20;
-
-$page = SELECT COUNT(*) AS key_count, AGGREGATE_LIST_DISTINCT(IF(String::Contains(text, $probe),
-        AsStruct(AsTuple(path, first_line) AS location))) AS hits
-    FROM browser_source_blocks WHERE block_id IN $first_keys;
-
--- A nonempty page below the limit contains every candidate. A full page is
--- enough when 20 distinct groups match the whole needle. An empty page may
--- mean the probe has no indexable trigram, so let LIKE handle that case.
-$verified_locations = SELECT IF(key_count > 0 AND
-    (key_count < 20 OR (ListLength(hits) = 20 AND $whole_needle)), hits) FROM $page;
-
--- Escape LIKE metacharacters so the fallback also searches for a literal.
-$literal = Unicode::ReplaceAll(Unicode::ReplaceAll(Unicode::ReplaceAll(
-    $probe, "!"u, "!!"u), "%"u, "!%"u), "_"u, "!_"u);
-$pattern = "%"u || $literal || "%"u;
-
-$matches = SELECT block_id FROM browser_source_blocks VIEW block_trigrams
-    WHERE text LIKE $pattern ESCAPE "!";
-$fallback = SELECT DISTINCT AsTuple(path, first_line) AS location
-    FROM browser_source_blocks WHERE block_id IN $matches
-    ORDER BY location LIMIT IF($verified_locations IS NOT NULL, 0ul,
-        IF($whole_needle, 20ul, NULL));
-
-$candidates = SELECT location FROM AS_TABLE(COALESCE($verified_locations, []))
-    UNION ALL SELECT location FROM $fallback;
-
-$groups = SELECT path, first_line, MIN(block_id) AS first_id,
-        AGGREGATE_LIST(AsTuple(block_id, text)) AS parts
-    FROM browser_source_blocks VIEW by_location WHERE (path, first_line) IN $candidates
-    GROUP BY path, first_line;
-
-$lines = ($parts, $first_id) -> {
-    $body = ($part) -> (IF($part.0 = $first_id, $part.1, Unicode::Substring($part.1, 127u)));
-    $text = Unicode::JoinFromList(ListMap(ListSort($parts), $body), ""u);
-    $normalized = Unicode::ReplaceAll($text, "\r\n"u, "\n"u);
-    RETURN ListEnumerate(Unicode::SplitToList($normalized, "\r\n"u, false));
-};
-
-SELECT path, first_line + line.0 AS line_number, line.1 AS source_line
-FROM $groups FLATTEN LIST BY ($lines(parts, first_id) AS line)
-WHERE String::Contains(line.1, $needle)
-ORDER BY path, line_number
-LIMIT 20;
-
-
-{% endcut %}
-
-Для запуска [search.sql](search.sql) передайте искомую подстроку в параметре `$needle`.
+Сначала запрос проверяет первые 20 подходящих блоков и собирает их строки из фрагментов. Если в полной выборке оказалось меньше 20 совпавших строк, поиск продолжается. Для выражений, которые могут пересечь перекрытие, запрос дополнительно проверяет составные строки до найденной границы, а при её отсутствии — во всём индексе.
 
 ```bash
 ~/github/ydb/apps/ydb/ydb -e grpc://localhost:61452 -d /local --no-discovery \
@@ -91,7 +30,9 @@ LIMIT 20;
   --param '$needle="GetFilteringDetailsString("'
 ```
 
-Запрос вернул три строки из `browser/client/src/net/dns/opt_record_rdata.cc`.
+Для поиска по регулярному выражению замените последний аргумент на `--param '$regex="timeout|refused"'`.
+
+Запрос с подстрокой вернул три строки из `browser/client/src/net/dns/opt_record_rdata.cc`.
 
 | Строка | Исходный текст |
 |---:|---|
@@ -99,67 +40,25 @@ LIMIT 20;
 | 80 | `auto db = GetFilteringDetailsString(entry, "db");` |
 | 81 | `auto id = GetFilteringDetailsString(entry, "id");` |
 
-Медиана серверного времени с прогретым планом составила 130 мс.
-
 {% cut "Статистика выполнения запроса" %}
 
-query_phases {
-  duration_us: 609
-  cpu_time_us: 162
-}
-query_phases {
-  duration_us: 133760
-  table_access {
-    name: "/local/browser_source_blocks"
-    reads {
-      rows: 6
-      bytes: 1921603
-    }
-    partitions_count: 3
-  }
-  table_access {
-    name: "/local/browser_source_blocks/block_trigrams/indexImplTable"
-    reads {
-      rows: 719
-      bytes: 29644449
-    }
-  }
-  cpu_time_us: 1237
-  affected_shards: 3
-}
-query_phases {
-  duration_us: 3021
-  table_access {
-    name: "/local/browser_source_blocks"
-    reads {
-      rows: 1
-      bytes: 8220
-    }
-    partitions_count: 1
-  }
-  table_access {
-    name: "/local/browser_source_blocks/block_trigrams/indexImplTable"
-  }
-  table_access {
-    name: "/local/browser_source_blocks/by_location/indexImplTable"
-    reads {
-      rows: 1
-      bytes: 8
-    }
-    partitions_count: 1
-  }
-  cpu_time_us: 2600
-  affected_shards: 2
-}
-compilation {
-  from_cache: true
-}
-process_cpu_time_us: 1213
-total_duration_us: 138975
-total_cpu_time_us: 5212
+Медиана серверного времени по трём запускам после прогрева плана (`--stats=basic`, версия `0e5a4cb3fe8`).
+
+| Запрос | Строк | Время |
+|---|---:|---:|
+| `#include` | 20 | 14 мс |
+| `GetFilteringDetailsString(` | 3 | 16 мс |
+| `timeout\|refused` | 20 | 17 мс |
+| `^#include` | 20 | 17 мс |
+| `timeout\|x` | 20 | 15 мс |
+| `(?i)foo` | 20 | 14 мс |
+| `z[qx]{2,4}` | 20 | 28 мс |
+| `zΩя` | 0 | 5 мс |
+| `#include.*zΩя` | 0 | 11,6 с |
+
+Для `GetFilteringDetailsString(` прочитано 24 сегмента индекса триграмм (1,11 МБ). Для `#include.*zΩя` совпадений нет, но проверка составных строк потребовала прочитать 472 МБ из основной таблицы.
 
 {% endcut %}
-
 
 ## Стенд
 
