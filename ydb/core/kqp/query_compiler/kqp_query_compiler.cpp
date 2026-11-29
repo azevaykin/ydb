@@ -1650,6 +1650,15 @@ private:
             }
 
             TKqpReadTableFullTextIndexSettings settingsObj = TKqpReadTableFullTextIndexSettings::Parse(settings.Settings().Cast());
+            if (settingsObj.OrderedReadLimitHint) {
+                const auto hint = TExprBase(settingsObj.OrderedReadLimitHint);
+                auto* target = fullTextProto.MutableOrderedReadLimitHint();
+                if (auto param = hint.Maybe<TCoParameter>()) {
+                    target->MutableParamValue()->SetParamName(param.Cast().Name().StringValue());
+                } else {
+                    FillLiteralProto(hint.Cast<TCoDataCtor>(), *target->MutableLiteralValue());
+                }
+            }
             if (settingsObj.ItemsLimit) {
                 auto itemsLimit = TExprBase(settingsObj.ItemsLimit);
                 if (itemsLimit.Maybe<TCoParameter>()) {
