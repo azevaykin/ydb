@@ -80,6 +80,7 @@
 #include <util/string/vector.h>
 #include <util/generic/queue.h>
 #include <util/generic/algorithm.h>
+#include <util/generic/xrange.h>
 
 #include <util/string/escape.h>
 
@@ -1457,6 +1458,93 @@ public:
     }
 };
 
+// Compact unscored queries can stop decoding an intersection as soon as one
+// required posting has no documents left.
+template <typename TDocId>
+class TCompactAndMergeAlgorithm : public IMergeAlgorithm<TDocId> {
+    using TBase = IMergeAlgorithm<TDocId>;
+    bool Finished = false;
+
+protected:
+    using TDocInfoPtr = typename TBase::TDocInfoPtr;
+    using TBase::Streams;
+
+    bool AdvancePosting(size_t term, bool& finished) {
+        auto& stream = *Streams[term];
+        if (stream.MoveToNext()) {
+            return true;
+        }
+        finished = stream.IsEof();
+        return false;
+    }
+
+    // A full turn at the same document ID proves a match. An empty buffer
+    // suspends the walk until the next posting batch arrives.
+    std::optional<TDocId> FindIntersection(const auto& terms, bool& finished) {
+        TDocId target = std::numeric_limits<TDocId>::lowest();
+        size_t equal = 0;
+        for (;;) {
+            for (size_t term : terms) {
+                auto& stream = *Streams[term];
+                if (!stream.GetUnprocessedDocumentCount()) {
+                    return {};
+                }
+                auto id = stream.GetLeastDocId();
+                while (id < target) {
+                    if (!AdvancePosting(term, finished)) {
+                        return {};
+                    }
+                    id = stream.GetLeastDocId();
+                }
+                if (id > target) {
+                    target = id;
+                    equal = 0;
+                }
+                if (++equal == terms.size()) {
+                    return target;
+                }
+            }
+        }
+    }
+
+public:
+    TCompactAndMergeAlgorithm(std::vector<std::unique_ptr<TTokenStream<TDocId>>>&& streams,
+        const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes)
+        : TBase(std::move(streams), std::numeric_limits<ui64>::max(), false, keyColumnTypes)
+    {}
+
+    void AddResult(ui64 term, std::unique_ptr<TEvDataShard::TEvReadResult> msg) override {
+        Streams[term]->AddResult(std::move(msg));
+    }
+
+    void FinishTokenStream(ui64 term) override {
+        Streams[term]->SetReadFinished();
+        Finished |= Streams[term]->IsEof();
+    }
+
+    bool Done() const override {
+        return Finished;
+    }
+
+    std::vector<TDocInfoPtr> FindMatches(size_t maxMatches) override {
+        const auto terms = xrange(Streams.size());
+        std::vector<TDocInfoPtr> matches;
+        while (!Finished && matches.size() < maxMatches) {
+            const auto match = FindIntersection(terms, Finished);
+            if (!match) {
+                break;
+            }
+            matches.emplace_back(MakeIntrusive<TDocumentInfo<TDocId>>(*match));
+            for (size_t term : terms) {
+                if (!AdvancePosting(term, Finished) && Finished) {
+                    break;
+                }
+            }
+        }
+        return matches;
+    }
+};
+
 using TRegexPostingExpr = NFulltext::TRegexCandidateExpr<size_t>;
 
 TRegexPostingExpr BindRegexTerms(const NFulltext::TRegexCandidates& expr, const auto& wordIndex) {
@@ -2728,13 +2816,25 @@ private:
                 YQL_ENSURE(MatchedItemsCount <= static_cast<ui64>(Limit));
                 maxMatches = std::min<ui64>(maxMatches, Limit - MatchedItemsCount);
             }
-            if (maxMatches == 0) {
+            if (maxMatches == 0 && !(IndexTableReader->GetIsCompact() && MergeAlgo->Done())) {
                 return;
             }
         }
         auto matches = MergeAlgo->FindMatches(maxMatches);
-        const bool needsMore = matches.size() < maxMatches;
+        bool needsMore = matches.size() < maxMatches;
         MatchedItemsCount += matches.size();
+        if (IndexTableReader->GetIsCompact() && !MainTableReader->GetWithRelevance() && MergeAlgo->Done()) {
+            // A complete compact intersection may still have other posting iterators open.
+            const auto& reads = ReadsState.GetReads();
+            for (auto it = reads.begin(); it != reads.end();) {
+                const auto& [readId, info] = *it++;
+                if (info.ReadKind == EReadKind_Word) {
+                    CancelRead(readId, info.ShardId);
+                    ReadsState.RemoveRead(readId);
+                }
+            }
+            needsMore = false;
+        }
         // An empty batch can finalize relevance scoring after the last posting read.
         FetchDocumentDetails(matches);
 
@@ -2962,7 +3062,10 @@ private:
             required.push_back(wordInfo->Required);
         }
 
-        if (requiredCount == Words.size() || (defaultOperator == EDefaultOperator::And && RegexPatterns.empty())) {
+        const bool strictAnd = requiredCount == Words.size() || (defaultOperator == EDefaultOperator::And && RegexPatterns.empty());
+        if (strictAnd && IndexTableReader->GetIsCompact() && !MainTableReader->GetWithRelevance()) {
+            MergeAlgo = std::make_unique<TCompactAndMergeAlgorithm<TDocId>>(std::move(streams), MainTableReader->GetKeyColumnTypes());
+        } else if (strictAnd) {
             MergeAlgo = std::make_unique<TAndOptimizedMergeAlgorithm<TDocId>>(
                 std::move(streams),
                 MainTableReader->GetWithRelevance(),
