@@ -2962,6 +2962,12 @@ void TKqpTasksGraph::BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQu
         }
     }
 
+    if (fullTextSource.HasOrderedReadLimitHint()) {
+        auto value = ExtractPhyValue(stageInfo, fullTextSource.GetOrderedReadLimitHint(),
+            TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod());
+        settings->SetOrderedReadLimitHint(value.Get<ui64>());
+    }
+
     if (fullTextSource.HasBFactor()) {
         if (const auto value = extractFloatingPointSetting(fullTextSource.GetBFactor())) {
             settings->SetBFactor(*value);
