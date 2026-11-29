@@ -3557,6 +3557,72 @@ Y_UNIT_TEST(CompactExactRegexPosting) {
     check("Text REGEXP 'foo'", "[[5u]]", 5);
 }
 
+Y_UNIT_TEST(CompactRegexPostingWindowWithOnlineUpdates) {
+    const auto oldSegment = NDataShard::gFulltextMaxSegment;
+    const auto oldRead = GetDefaultReadSettings();
+    const auto oldAck = GetDefaultReadAckSettings();
+    Y_DEFER {
+        NDataShard::gFulltextMaxSegment = oldSegment;
+        SetDefaultReadSettings(oldRead->Record);
+        SetDefaultReadAckSettings(oldAck->Record);
+    };
+    NDataShard::gFulltextMaxSegment = 1;
+
+    auto settings = TKikimrSettings().SetFeatureFlags(CompactRegexFlags()).SetUseRealThreads(false);
+    settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+    settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+    TKikimrRunner kikimr(settings);
+    auto db = kikimr.GetQueryClient();
+    auto& runtime = *kikimr.GetTestServer().GetRuntime();
+    kikimr.RunCall([&] {
+        CreateTexts(db, true);
+        ExecOk(db, R"sql(
+            UPSERT INTO `/Root/Texts` (Key, Text) VALUES (1, "foo"), (2, "foo"), (3, "foo"), (4, "food");
+        )sql");
+        AddIndexNGram(db);
+        ExecOk(db, R"sql(
+            UPSERT INTO `/Root/Texts` (Key, Text) VALUES (2, "bar"), (5, "foo");
+        )sql");
+    });
+    const auto shards = GetTableShards(&kikimr.GetTestServer(), runtime.AllocateEdgeActor(),
+        TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable);
+    UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1);
+    for (ui32 bytes : {32_KB, 1_MB}) {
+        // Each static segment and online delta gets a separate response.
+        SetDefaultIteratorQuotaSettings(1, bytes);
+        TVector<ui32> initialBytes;
+        TVector<ui32> ackBytes;
+        auto observer = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            const auto* forward = ev->Get();
+            if (forward->TabletId != shards.front()) {
+                return;
+            }
+            const auto* message = forward->Ev.Get();
+            if (message->Type() == TEvDataShard::TEvRead::EventType) {
+                initialBytes.push_back(static_cast<const TEvDataShard::TEvRead*>(message)->Record.GetMaxBytes());
+            } else if (message->Type() == TEvDataShard::TEvReadAck::EventType) {
+                ackBytes.push_back(static_cast<const TEvDataShard::TEvReadAck*>(message)->Record.GetMaxBytes());
+            }
+        });
+        const auto result = kikimr.RunCall([&] {
+            return db.ExecuteQuery(R"sql(
+                SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE Text REGEXP '^foo$' ORDER BY Key LIMIT 4;
+            )sql", NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic))
+                .ExtractValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson("[[[1u]];[[3u]];[[5u]]]", FormatResultSetYson(result.GetResultSet(0)));
+        // The postings include "food" and exclude key 2 after the online removal.
+        AssertTableStats(result, "/Root/Texts", {.ExpectedReads = 4});
+        UNIT_ASSERT_VALUES_EQUAL(initialBytes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(initialBytes.front(), std::min<ui32>(bytes, 64_KB));
+        UNIT_ASSERT(!ackBytes.empty());
+        for (const auto ack : ackBytes) {
+            UNIT_ASSERT_VALUES_EQUAL(ack, bytes);
+        }
+    }
+}
+
 Y_UNIT_TEST(RegexAlternationPostingBatches) {
     const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
     const auto oldRead = GetDefaultReadSettings();
