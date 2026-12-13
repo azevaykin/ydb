@@ -51,6 +51,7 @@ struct TEventWithDatabaseId : public TEventLocal<TEv, TEventType> {
 
     TString Database;
     TString DatabaseId;
+    bool AllowChecksumScript = false;
 };
 
 struct TEvForgetScriptExecutionOperation : public TEventWithDatabaseId<TEvForgetScriptExecutionOperation, TKqpScriptExecutionEvents::EvForgetScriptExecutionOperation> {

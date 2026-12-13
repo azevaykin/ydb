@@ -115,6 +115,8 @@ int TCommandGetOperation::Run(TConfig& config) {
         return GetOperation<NBackup::TBackupCollectionRestoreResponse>(client, OperationId, OutputFormat);
     case TOperationId::COMPACTION:
         return GetOperation<NTable::TCompactionOperation>(client, OperationId, OutputFormat);
+    case TOperationId::CHECKSUM:
+        return GetOperation<NTable::TChecksumOperation>(client, OperationId, OutputFormat);
     case TOperationId::ANALYZE:
         return GetOperation<NTable::TAnalyzeOperation>(client, OperationId, OutputFormat);
     case TOperationId::SET_NOT_NULL:
@@ -164,6 +166,7 @@ void TCommandListOperations::InitializeKindToHandler(TConfig& config) {
         {"fullbackup", &ListOperations<NBackup::TFullBackupResponse>},
         {"restore", &ListOperations<NBackup::TBackupCollectionRestoreResponse>},
         {"compaction", &ListOperations<NTable::TCompactionOperation>},
+        {"checksum", &ListOperations<NTable::TChecksumOperation>},
         {"analyze", &ListOperations<NTable::TAnalyzeOperation>},
         {"setnotnull", &ListOperations<NTable::TSetNotNullOperation>},
     };

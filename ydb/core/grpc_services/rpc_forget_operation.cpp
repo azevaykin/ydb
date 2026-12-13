@@ -10,6 +10,7 @@
 #include <ydb/core/statistics/events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_backup.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
+#include <ydb/core/tx/schemeshard/schemeshard_checksum.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export.h>
 #include <ydb/core/tx/schemeshard/schemeshard_forced_compaction.h>
 #include <ydb/core/tx/schemeshard/schemeshard_import.h>
@@ -50,6 +51,8 @@ class TForgetOperationRPC: public TRpcOperationRequestActor<TForgetOperationRPC,
             return "[ForgetForcedCompaction]";
         case TOperationId::FULL_BACKUP:
             return "[ForgetFullBackup]";
+        case TOperationId::CHECKSUM:
+            return "[ForgetChecksum]";
         case TOperationId::ANALYZE:
             return "[ForgetAnalyze]";
         case TOperationId::SET_NOT_NULL:
@@ -75,6 +78,9 @@ class TForgetOperationRPC: public TRpcOperationRequestActor<TForgetOperationRPC,
             return new TEvForcedCompaction::TEvForgetRequest(TxId, GetDatabaseName(), RawOperationId);
         case TOperationId::FULL_BACKUP:
             return new TEvBackup::TEvForgetFullBackupRequest(TxId, GetDatabaseName(), RawOperationId);
+        case TOperationId::CHECKSUM:
+            return new TEvChecksum::TEvOperationRequest(
+                TEvChecksum::TOperationRequest::FORGET, GetDatabaseName(), Request->GetSerializedToken(), BinaryOperationId_);
         case TOperationId::SET_NOT_NULL:
             return new TEvSetColumnConstraint::TEvForgetRequest(TxId, GetDatabaseName(), RawOperationId);
         default:
@@ -162,10 +168,11 @@ class TForgetOperationRPC: public TRpcOperationRequestActor<TForgetOperationRPC,
         config.RetryPolicy = {.RetryLimitCount = 3};
         SAPipeClient_ = RegisterWithSameMailbox(NTabletPipe::CreateClient(SelfId(), saTabletId, config));
         NTabletPipe::SendData(SelfId(), SAPipeClient_,
-            new NStat::TEvStatistics::TEvAnalyzeOpForgetRequest(GetDatabaseName(), AnalyzeOperationId_));
+            new NStat::TEvStatistics::TEvAnalyzeOpForgetRequest(GetDatabaseName(), BinaryOperationId_));
     }
 
-    void Handle(NStat::TEvStatistics::TEvAnalyzeOpForgetResponse::TPtr& ev) {
+    template<typename TEventPtr>
+    void Handle(TEventPtr& ev) {
         const auto& record = ev->Get()->Record;
         Reply(record.GetStatus(), record.GetIssues());
     }
@@ -311,12 +318,18 @@ public:
                 }
                 break;
 
+            case TOperationId::CHECKSUM:
+                if (!TryGetUlidId(OperationId, BinaryOperationId_)) {
+                    return Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Unable to extract checksum operation id");
+                }
+                ResolveDatabase(NACLib::ConnectDatabase);
+                break;
             case TOperationId::ANALYZE:
                 if (!AppData()->FeatureFlags.GetEnableAnalyzeLongRunningOperation()) {
                     return Reply(StatusIds::UNSUPPORTED, TIssuesIds::DEFAULT_ERROR,
                         "ANALYZE long-running operation is disabled");
                 }
-                if (!TryGetUlidId(OperationId, AnalyzeOperationId_)) {
+                if (!TryGetUlidId(OperationId, BinaryOperationId_)) {
                     return Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Unable to extract operation id");
                 }
                 ResolveStatisticsAggregatorForForget();
@@ -350,6 +363,7 @@ public:
             hFunc(TEvIndexBuilder::TEvForgetResponse, Handle);
             hFunc(TEvForcedCompaction::TEvForgetResponse, Handle);
             hFunc(TEvSetColumnConstraint::TEvForgetResponse, Handle);
+            hFunc(NSchemeShard::TEvChecksum::TEvResponse, Handle);
             hFunc(NKqp::TEvForgetScriptExecutionOperationResponse, Handle);
             hFunc(TEvBackup::TEvForgetIncrementalBackupResponse, Handle);
             hFunc(TEvBackup::TEvForgetBackupCollectionRestoreResponse, Handle);
@@ -364,7 +378,7 @@ public:
 private:
     TOperationId OperationId;
     ui64 RawOperationId = 0;
-    TString AnalyzeOperationId_;
+    TString BinaryOperationId_;
     TActorId SAPipeClient_;
 
     static constexpr ui64 SANav1Cookie = 100;

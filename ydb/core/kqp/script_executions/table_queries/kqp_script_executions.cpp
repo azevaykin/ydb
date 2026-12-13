@@ -1,6 +1,7 @@
 #include "kqp_script_executions.h"
 #include "kqp_script_executions_impl.h"
 
+#include <ydb/core/base/request_types.h>
 #include <ydb/core/fq/libs/common/rows_proto_splitter.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
@@ -107,9 +108,9 @@ public:
     TQueryBase(const TString& operationName, TSettings&& settings)
         : TBase(NKikimrServices::KQP_PROXY, settings.SessionId, {}, /* isSystemUser */ true)
         , Database(std::move(settings.Database))
-        , ExecutionId(std::move(settings.ExecutionId))
         , LeaseGeneration(settings.LeaseGeneration.value_or(0))
     {
+        SetExecutionId(std::move(settings.ExecutionId));
         SetOperationInfo(operationName, CreateTraceId(settings.SessionId));
     }
 
@@ -145,6 +146,13 @@ private:
     }
 
 protected:
+    void SetExecutionId(TString executionId) {
+        ExecutionId = std::move(executionId);
+        if (IsChecksumScriptExecutionId(ExecutionId)) {
+            RequestType = TString(NRequestTypes::ChecksumScriptMetadata);
+        }
+    }
+
     TString CreateTraceId(const TString& sessionId = "") const {
         TStringBuilder result;
 
@@ -496,6 +504,18 @@ public:
 
 private:
     void OnRunQuery() override {
+        if (IsChecksumScriptExecutionId(ExecutionId)) {
+            constexpr char sql[] = R"(
+                DECLARE $database AS Text;
+                DECLARE $execution_id AS Text;
+                SELECT run_script_actor_id FROM `.metadata/script_executions`
+                WHERE database = $database AND execution_id = $execution_id;
+            )";
+            auto params = CreateParams();
+            SetQueryResultHandler(&TThis::OnChecksumExecutionFetched, "Check existing checksum execution");
+            RunDataQuery(sql, &params, TTxControl::BeginTx());
+            return;
+        }
         if (!StreamingQueryPath) {
             CreateScriptExecution();
             return;
@@ -529,6 +549,19 @@ private:
 
         SetQueryResultHandler(&TThis::OnStreamingOperationStateFetched, "Validate streaming operation state");
         RunDataQuery(sql, &params, TTxControl::BeginTx());
+    }
+
+    void OnChecksumExecutionFetched() {
+        NYdb::TResultSetParser result(ResultSets.at(0));
+        if (result.TryNextRow()) {
+            // A retry after an ambiguous commit may find the row created by this same runner.
+            StartRunner = result.ColumnParser("run_script_actor_id").GetOptionalUtf8() == ScriptExecutionRunnerActorIdString(RunScriptActorId);
+            CommitTransaction();
+        } else if (ChecksumScriptStartExpired(ExecutionId, TActivationContext::Now())) {
+            Finish(Ydb::StatusIds::TIMEOUT, "Checksum submission expired");
+        } else {
+            CreateScriptExecution();
+        }
     }
 
     void OnStreamingOperationStateFetched() {
@@ -698,7 +731,7 @@ private:
         // clang-format on
 
         SetQueryResultHandler(&TThis::OnQueryResult, "Create script execution operation");
-        RunDataQuery(sql, &params, StreamingQueryPath ? TTxControl::ContinueAndCommitTx() : TTxControl::BeginAndCommitTx());
+        RunDataQuery(sql, &params, TxId ? TTxControl::ContinueAndCommitTx() : TTxControl::BeginAndCommitTx());
     }
 
     void OnFinish(const Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) override {
@@ -710,7 +743,7 @@ private:
             {"issues", issues.ToOneLineString()});
 
         if (status == Ydb::StatusIds::SUCCESS) {
-            Send(Owner, new TEvPrivate::TEvCreateScriptOperationResponse(ExecutionId, std::move(issues)));
+            Send(Owner, new TEvPrivate::TEvCreateScriptOperationResponse(ExecutionId, std::move(issues), StartRunner));
         } else {
             Send(Owner, new TEvPrivate::TEvCreateScriptOperationResponse(status, std::move(issues)));
         }
@@ -736,6 +769,7 @@ private:
         return serializedParams.Str();
     }
 
+    bool StartRunner = true;
     const TActorId RunScriptActorId;
     const NKikimrKqp::TEvQueryRequest Request;
     const NKikimrKqp::TScriptExecutionOperationMeta Meta;
@@ -806,6 +840,8 @@ public:
                 .ResultsTtl = GetDuration(meta.GetResultsTtl()),
                 .ProgressStatsPeriod = ev.ProgressStatsPeriod,
                 .CheckpointInterval = ev.CheckpointInterval,
+                .ChecksumParentSessionId = ev.ChecksumParentSessionId,
+                .ChecksumPoolDeadline = ev.ChecksumPoolDeadline,
                 .Counters = Counters,
                 .SaveQueryPhysicalGraph = ev.SaveQueryPhysicalGraph,
                 .PhysicalGraph = ev.QueryPhysicalGraph,
@@ -852,7 +888,11 @@ public:
         Send(
             Event->Sender, new TEvKqp::TEvScriptResponse(ScriptExecutionOperationFromExecutionId(ev->Get()->ExecutionId), ev->Get()->ExecutionId,
                                Ydb::Query::EXEC_STATUS_STARTING, GetExecModeFromAction(Event->Get()->Record.GetRequest().GetAction())));
-        Send(RunScriptActorId, new TEvents::TEvWakeup());
+        if (ev->Get()->StartRunner) {
+            Send(RunScriptActorId, new TEvents::TEvWakeup());
+        } else {
+            Send(RunScriptActorId, new TEvents::TEvPoison());
+        }
         PassAway();
     }
 
@@ -1603,6 +1643,7 @@ public:
         const ui64 Cookie = 0;
         const bool AllowRestart = true;
         const bool FailOnNotFound = true;
+        const bool ReplyToGetOperation = false;
     };
 
     TFinalizeScriptLeaseActor(const TActorId& replyActorId, TString database, TString executionId,
@@ -1916,14 +1957,7 @@ private:
     }
 
     void Reply() {
-        YDB_LOG_DEBUG("[ScriptExecutions] Reply success",
-            {"logPrefix", LogPrefix()});
-        Send(ReplyActorId,
-            new TEvPrivate::TEvFinalizeScriptLeaseResult(Ydb::StatusIds::SUCCESS, {
-                                                                                      .LeaseVerified = LeaseVerified,
-                                                                                      .ExecutionEntryExists = EntryExists,
-                                                                                  }), /* flags */ 0, Settings.Cookie);
-        PassAway();
+        Reply(Ydb::StatusIds::SUCCESS, NYql::TIssues{});
     }
 
     void Reply(const Ydb::StatusIds::StatusCode status, const TString& message) {
@@ -1942,12 +1976,13 @@ private:
                 {"issues", issues.ToOneLineString()});
         }
 
-        Send(ReplyActorId,
-            new TEvPrivate::TEvFinalizeScriptLeaseResult(status,
-                {
-                    .LeaseVerified = LeaseVerified,
-                    .ExecutionEntryExists = EntryExists,
-                }, std::move(issues)), /* flags */ 0, Settings.Cookie);
+        if (Settings.ReplyToGetOperation) {
+            Send(ReplyActorId, new TEvGetScriptExecutionOperationResponse(status,
+                {.ExecutionEntryExists = EntryExists, .RequestStatus = status}, std::move(issues)), 0, Settings.Cookie);
+        } else {
+            Send(ReplyActorId, new TEvPrivate::TEvFinalizeScriptLeaseResult(status,
+                {.LeaseVerified = LeaseVerified, .ExecutionEntryExists = EntryExists}, std::move(issues)), 0, Settings.Cookie);
+        }
         PassAway();
     }
 
@@ -2336,10 +2371,12 @@ public:
     TGetScriptExecutionOperationQueryActor(
         TString database, NOperationId::TOperationId operationId, std::optional<TString> userSID, const bool failOnNotFound, const ui64 cookie)
         : TQueryWithAccessValidationBase(__func__, { .Database = std::move(database) }, std::move(userSID))
-        , OperationId(std::move(operationId))
         , FailOnNotFound(failOnNotFound)
         , Cookie(cookie)
     {
+        if (auto id = ScriptExecutionIdFromOperation(operationId, ParseError)) {
+            SetExecutionId(std::move(*id));
+        }
     }
 
 private:
@@ -2348,14 +2385,11 @@ private:
             return;
         }
 
-        TString error;
-        auto executionId = ScriptExecutionIdFromOperation(OperationId, error);
-        if (!executionId) {
-            Finish(Ydb::StatusIds::BAD_REQUEST, error);
+        if (ParseError) {
+            Finish(Ydb::StatusIds::BAD_REQUEST, ParseError);
             return;
         }
 
-        ExecutionId = std::move(*executionId);
         Metadata.set_execution_id(ExecutionId);
         SetOperationInfo(OperationName, CreateTraceId());
 
@@ -2505,6 +2539,7 @@ private:
 
                 LeaseStatus = static_cast<ELeaseState>(
                     result.ColumnParser("lease_state").GetOptionalInt32().value_or(static_cast<i32>(ELeaseState::ScriptRunning)));
+                CheckExpiredLease = IsChecksumScriptExecutionId(ExecutionId) && *leaseDeadline < TActivationContext::Now();
                 if (*LeaseStatus == ELeaseState::WaitRetry) {
                     SuspendedUntil = *leaseDeadline;
                 } else if (*LeaseStatus == ELeaseState::ScriptFinalizing) {
@@ -2524,6 +2559,13 @@ private:
             {"logPrefix", LogPrefix()},
             {"operationStatus", (OperationStatus ? Ydb::StatusIds::StatusCode_Name(*OperationStatus) : "<null>")},
             {"leaseStatus", (LeaseStatus ? static_cast<i64>(*LeaseStatus) : -1)});
+
+        if (CheckExpiredLease && status == Ydb::StatusIds::SUCCESS) {
+            // Release the metadata session while the native lease checker probes the runner.
+            Register(new TFinalizeScriptLeaseActor(Owner, Database, ExecutionId, {}, nullptr,
+                {.Cookie = Cookie, .AllowRestart = false, .FailOnNotFound = false, .ReplyToGetOperation = true}));
+            return;
+        }
 
         bool ready = !!OperationStatus;
         if (LeaseStatus && OperationStatus) {
@@ -2564,7 +2606,7 @@ private:
                 }, std::move(OperationIssues)), /* flags */ 0, Cookie);
     }
 
-    const NOperationId::TOperationId OperationId;
+    TString ParseError;
     const bool FailOnNotFound = true;
     const ui64 Cookie = 0;
     NYql::TIssues OperationIssues;
@@ -2574,6 +2616,7 @@ private:
     std::optional<ELeaseState> LeaseStatus;
     bool StateSaved = false;
     bool ExecutionEntryExists = true;
+    bool CheckExpiredLease = false;
     TInstant SuspendedUntil;
     TInstant SubmittedAt;
     TInstant FinishedAt;
@@ -2627,6 +2670,7 @@ private:
             -- TListScriptExecutionOperationsQuery::OnRunQuery
             DECLARE $database AS Text;
             DECLARE $page_size AS Uint64;
+            DECLARE $checksum_prefix AS Text;
             DECLARE $user_sid AS Optional<Text>;
 
             SELECT
@@ -2642,6 +2686,7 @@ private:
                 transient_issues
             FROM `.metadata/script_executions`
             WHERE database = $database AND (expire_at > CurrentUtcTimestamp() OR expire_at IS NULL)
+                AND NOT StartsWith(execution_id, $checksum_prefix)
         )";
         if (UserSID) {
             sql << R"(
@@ -2663,6 +2708,9 @@ private:
         params
             .AddParam("$database")
                 .Utf8(Database)
+                .Build()
+            .AddParam("$checksum_prefix")
+                .Utf8(TString(ChecksumScriptExecutionPrefix))
                 .Build()
             .AddParam("$page_size")
                 .Uint64(PageSize + 1)
@@ -3785,8 +3833,26 @@ private:
                 .Build();
         // clang-format on
 
+        if (IsChecksumScriptExecutionId(ExecutionId)) {
+            // Fetch the one digest on the existing metadata session, even at the user session limit.
+            SetQueryResultHandler(&TThis::OnChecksumResult);
+            return RunDataQuery(sql, &params);
+        }
         SetQueryResultHandler(&TThis::OnQueryResult, TStringBuilder() << "Fetch results for offset " << Offset << ", limit: " << RowsLimit);
         RunStreamQuery(sql, &params, SizeLimit ? SizeLimit : 60_MB);
+    }
+
+    void OnChecksumResult() {
+        if (ResultSets.size() != 1 || ResultSets.front().RowsCount() != 1) {
+            return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Expected a single stored checksum row");
+        }
+        NYdb::TResultSetParser row(ResultSets.front());
+        row.TryNextRow();
+        const auto value = row.ColumnParser("result_set").GetOptionalString();
+        if (!value || !ResultSet.add_rows()->ParseFromString(*value)) {
+            return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Invalid stored checksum row");
+        }
+        Finish();
     }
 
     void OnStreamResult(NYdb::TResultSet&& resultSet) override {

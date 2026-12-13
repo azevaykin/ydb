@@ -10,10 +10,6 @@
 
 namespace NKikimr {
 
-TString MakeTenantNodeEnumerationPath(const TString &tenantName) {
-    return "node+" + tenantName;
-}
-
 class TTenantNodeEnumerationPublisher : public TActorBootstrapped<TTenantNodeEnumerationPublisher> {
     void StartPublishing() {
         const TString assignedPath = MakeTenantNodeEnumerationPath(AppData()->TenantName);

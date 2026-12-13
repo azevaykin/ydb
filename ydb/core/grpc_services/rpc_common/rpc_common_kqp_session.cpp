@@ -1,3 +1,4 @@
+#include <ydb/core/base/request_types.h>
 #include <ydb/core/grpc_services/service_table.h>
 #include <ydb/core/grpc_services/query/service_query.h>
 
@@ -73,6 +74,7 @@ private:
     void CreateSessionImpl() {
         const auto& traceId = Request->GetTraceId();
         auto ev = MakeHolder<NKqp::TEvKqp::TEvCreateSessionRequest>();
+        ev->ChecksumMetadata = Request->IsInternalCall() && Request->GetRequestType().GetOrElse("") == NRequestTypes::ChecksumScriptMetadata;
 
         ev->Record.SetDeadlineUs(Request->GetDeadline().MicroSeconds());
         SetClientIdentitySettings(ev, *Request);

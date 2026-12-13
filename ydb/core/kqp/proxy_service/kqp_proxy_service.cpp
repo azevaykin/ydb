@@ -26,6 +26,7 @@
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/compute_actor/kqp_compute_actor.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/kqp/executer_actor/kqp_checksum.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/kqp/federated_query/actors/kqp_federated_query_actors.h>
 #include <ydb/core/kqp/federated_query/actors/pq_checkpoint_provider_integration/pq_checkpoint_provider_integration.h>
@@ -38,6 +39,7 @@
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/kqp/runtime/scheduler/service/service.h>
 #include <ydb/core/kqp/script_executions/finalization/kqp_finalize_script_service.h>
+#include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
 #include <ydb/core/kqp/script_executions/table_queries/kqp_script_executions.h>
 #include <ydb/library/yql/providers/common/http_gateway/yql_http_pool_cap_pusher.h>
 #include <ydb/core/kqp/session_actor/kqp_worker_common.h>
@@ -48,6 +50,7 @@
 #include <ydb/core/resource_pools/resource_pool_settings.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/schemeshard/schemeshard_checksum.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -820,7 +823,7 @@ public:
                 event.GetSupportsBalancing(),
                 event.GetClientAddress(), event.GetUserSID(), event.GetClientUserAgent(), event.GetClientSdkBuildInfo(),
                 event.GetClientPID(),
-                event.GetApplicationName(), event.GetUserName(), result))
+                event.GetApplicationName(), event.GetUserName(), result, ev->Get()->ChecksumParentSessionId, ev->Get()->ChecksumMetadata))
         {
             auto& response = *responseEv->Record.MutableResponse();
             response.SetSessionId(result.Value->SessionId);
@@ -1784,6 +1787,7 @@ public:
             sFunc(TEvFeatureFlags::TEvChanged, HandleFeatureFlagsChanged);
             hFunc(TEvEnsureScriptExecutionTables, Handle);
             hFunc(TEvScriptExecutionsTablesCreationFinished, Handle);
+            hFunc(NSchemeShard::TEvChecksum::TEvRecoverRequest, Handle);
             hFunc(NKqp::TEvForgetScriptExecutionOperation, Handle);
             hFunc(NKqp::TEvGetScriptExecutionOperation, Handle);
             hFunc(NKqp::TEvListScriptExecutionOperations, Handle);
@@ -1886,7 +1890,7 @@ private:
         const TString& clientPid,
         const TString& clientApplicationName,
         const TMaybe<TString>& clientUserName,
-        TProcessResult<TKqpSessionInfo*>& result)
+        TProcessResult<TKqpSessionInfo*>& result, const TString& checksumParentId = {}, bool checksumMetadata = false)
     {
         if (!database.empty() && AppData()->TenantName.empty()) {
             TString error = TStringBuilder() << "Node isn't ready to serve database requests.";
@@ -1914,7 +1918,9 @@ private:
         }
 
         auto sessionsLimitPerNode = TableServiceConfig.GetSessionsLimitPerNode();
-        if (sessionsLimitPerNode && !LocalSessions->CheckDatabaseLimits(database, sessionsLimitPerNode)) {
+        auto* parent = checksumParentId.empty() ? nullptr : LocalSessions->FindPtr(checksumParentId);
+        const bool shareParentSlot = parent && parent->Database == database && !LocalSessions->FindPtr(parent->ChecksumWorker);
+        if (sessionsLimitPerNode && !shareParentSlot && !LocalSessions->CheckDatabaseLimits(database, sessionsLimitPerNode, checksumMetadata)) {
             TString error = TStringBuilder() << "Active sessions limit exceeded, maximum allowed: "
                 << sessionsLimitPerNode;
             YDB_LOG_WARN("Active sessions limit exceeded",
@@ -1939,7 +1945,11 @@ private:
 
         auto workerId = TActivationContext::Register(sessionActor, SelfId(), TMailboxType::HTSwap, AppData()->UserPoolId);
         TKqpSessionInfo* sessionInfo = LocalSessions->Create(
-            sessionId, workerId, database, dbCounters, supportsBalancing, GetSessionIdleDuration());
+            sessionId, workerId, database, dbCounters, supportsBalancing, GetSessionIdleDuration(), checksumMetadata);
+        if (shareParentSlot) {
+            // A SQL session can lend its slot to one background scan.
+            parent->ChecksumWorker = workerId;
+        }
         KqpProxySharedResources->AtomicLocalSessionCount.store(LocalSessions->size());
 
         sessionInfo->ClientSID = clientSid;
@@ -2118,9 +2128,31 @@ private:
         Register(CreateScriptExecutionsTablesCreator(SecureScriptExecutions, ScriptExecutionsTablesGeneration), TMailboxType::HTSwap, AppData()->SystemPoolId);
     }
 
+    template<typename TRequest>
+    static bool IsChecksumScriptRequest(const TRequest& request) {
+        if constexpr (requires { request.OperationId; }) {
+            TString error;
+            const auto id = ScriptExecutionIdFromOperation(request.OperationId, error);
+            return id && IsChecksumScriptExecutionId(*id);
+        } else if constexpr (std::is_same_v<TRequest, TEvKqp::TEvScriptRequest>) {
+            return request.ExecutionId && IsChecksumScriptExecutionId(*request.ExecutionId);
+        } else if constexpr (requires { request.ExecutionId; }) {
+            return IsChecksumScriptExecutionId(request.ExecutionId);
+        }
+        return false;
+    }
+
     template<typename TEvent>
     bool CheckScriptExecutionsTablesReady(TEvent& ev, EDelayedRequestType requestType) {
-        if (!FeatureFlags.GetEnableScriptExecutionOperations()) {
+        const auto& request = *ev->Get();
+        const bool checksum = IsChecksumScriptRequest(request);
+        if constexpr (requires { request.AllowChecksumScript; }) {
+            if (checksum && !request.AllowChecksumScript) {
+                HandleDelayedRequestError(requestType, std::move(ev), Ydb::StatusIds::NOT_FOUND, {});
+                return false;
+            }
+        }
+        if (!checksum && !FeatureFlags.GetEnableScriptExecutionOperations()) {
             NYql::TIssues issues;
             issues.AddIssue("ExecuteScript feature is not enabled");
             HandleDelayedRequestError(requestType, std::move(ev), Ydb::StatusIds::UNSUPPORTED, std::move(issues));
@@ -2188,6 +2220,13 @@ private:
                 HandleDelayedRequestError(static_cast<EDelayedRequestType>(delayedEvent.RequestType), std::move(delayedEvent.Event), Ydb::StatusIds::INTERNAL_ERROR, {rootIssue});
             }
             DelayedEventsQueue.pop_front();
+        }
+    }
+
+    void Handle(NSchemeShard::TEvChecksum::TEvRecoverRequest::TPtr& ev) {
+        const auto& request = ev->Get()->Record;
+        if (request.GetOperationId().size() == 16 && request.GetSchemeShardId() && request.GetRecoveryCookie()) {
+            Register(CreateChecksumRecovery(request));
         }
     }
 

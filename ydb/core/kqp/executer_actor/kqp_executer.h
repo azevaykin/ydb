@@ -25,6 +25,8 @@
 namespace NKikimr {
 namespace NKqp {
 
+struct TChecksumExecution;
+
 struct TEvKqpExecuter {
     struct TEvCurrentExecutionStats : public TEventLocal<TEvCurrentExecutionStats, TKqpExecuterEvents::EvCurrentExecutionStats> {
         TCurrentExecStatsReport Report;
@@ -179,7 +181,7 @@ IActor* CreateKqpSchemeExecuter(
     bool temporary, bool createTmpDir, bool isCreateTableAs, TString tempDirName, TIntrusivePtr<TUserRequestContext> ctx,
     bool expectsResult = false, TTxAllocatorState::TPtr txAlloc = nullptr,
     const TActorId& kqpTempTablesAgentActor = TActorId(), NWilson::TTraceId traceId = {},
-    TInstant deadline = TInstant::Max());
+    TInstant deadline = TInstant::Max(), std::shared_ptr<TChecksumExecution> checksum = {});
 
 IActor* CreateKqpPublishChecksumExecuter(TKqpPhyTxHolder::TConstPtr tx, const TActorId& target, const TString& database,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline, TTxAllocatorState::TPtr alloc, bool streamResult,

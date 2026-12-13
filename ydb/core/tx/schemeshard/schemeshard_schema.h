@@ -2767,7 +2767,15 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<PathId, State>;
     };
 
+    struct ChecksumOperations : Table<142> {
+        struct OperationId : Column<1, NScheme::NTypeIds::String> {};
+        struct Data : Column<2, NScheme::NTypeIds::String> {};
+        using TKey = TableKey<OperationId>;
+        using TColumns = TableColumns<OperationId, Data>;
+    };
+
     using TTables = SchemaTables<
+        ChecksumOperations,
         DatabaseFreezes,
         Paths,
         TxInFlight,

@@ -19,6 +19,11 @@
 
 namespace NKikimr::NKqp {
 
+inline constexpr TStringBuf ChecksumScriptExecutionPrefix = "checksum-";
+TString MakeChecksumScriptExecutionId(TStringBuf textualUlid);
+bool IsChecksumScriptExecutionId(TStringBuf executionId);
+bool ChecksumScriptStartExpired(TStringBuf executionId, TInstant now);
+
 std::string ScriptExecutionOperationFromExecutionId(const std::string& executionId);
 
 NOperationId::TOperationId OperationIdFromExecutionId(const std::string& executionId);

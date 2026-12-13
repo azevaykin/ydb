@@ -2,11 +2,18 @@
 
 #include <ydb/core/base/request_types.h>
 #include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
+#include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/schemeshard/schemeshard_checksum.h>
 
 #include <ydb/public/api/protos/ydb_query_stats.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/arrow/accessor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/services/workload_manager/events.h>
@@ -106,6 +113,40 @@ TDataQueryResult QueryChecksum(TSession& session, TStringBuf table,
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
     return result;
+}
+
+void AssertOperationDigest(const TChecksumOperation& op, const TDigestResult& expected) {
+    UNIT_ASSERT_C(op.Ready(), op.Id().ToString());
+    UNIT_ASSERT_C(op.Status().IsSuccess(), op.Status().GetIssues().ToString());
+    UNIT_ASSERT_VALUES_EQUAL(op.Metadata().Algorithm, expected.Algorithm);
+    UNIT_ASSERT(op.Result());
+    UNIT_ASSERT_VALUES_EQUAL(op.Result()->Algorithm, expected.Algorithm);
+    UNIT_ASSERT_VALUES_EQUAL(op.Result()->Version, expected.Version);
+    UNIT_ASSERT_VALUES_EQUAL(op.Result()->Count, expected.Count);
+    UNIT_ASSERT_VALUES_EQUAL(op.Result()->Hash, expected.Hash);
+}
+
+TBlockEvents<TEvDataShard::TEvRead> BlockDigestReads(TTestActorRuntime& runtime) {
+    const auto table = Navigate(runtime, runtime.AllocateEdgeActor(), "/Root/digest_a", NSchemeCache::TSchemeCacheNavigate::EOp::OpTable);
+    return {runtime, [pathId = table->ResultSet.at(0).TableId.PathId](const auto& ev) {
+        const auto& id = ev->Get()->Record.GetTableId();
+        return id.GetOwnerId() == pathId.OwnerId && id.GetTableId() == pathId.LocalPathId;
+    }};
+}
+
+TChecksumOperation WaitForChecksum(TTestActorRuntime& runtime, NOperation::TOperationClient& operations,
+                                   const TOperation::TOperationId& id) {
+    const auto deadline = runtime.GetCurrentTime() + TDuration::Minutes(1);
+    for (;;) {
+        auto operation = runtime.WaitFuture(operations.Get<TChecksumOperation>(id));
+        if (operation.HasMetadata() && operation.Ready()) {
+            return operation;
+        }
+        UNIT_ASSERT_C(operation.HasMetadata() || operation.Status().GetStatus() == EStatus::UNAVAILABLE,
+            operation.Status().GetIssues().ToString());
+        UNIT_ASSERT_C(runtime.GetCurrentTime() < deadline, "Checksum did not finish");
+        runtime.SimulateSleep(TDuration::Seconds(1));
+    }
 }
 
 } // namespace
@@ -313,14 +354,25 @@ Y_UNIT_TEST_SUITE(Digest) {
     }
 
     Y_UNIT_TEST(CommandResolvesTablePaths) {
-        TKikimrRunner kikimr(ChecksumTableSettings());
+        auto settings = ChecksumTableSettings();
+        auto* alias = settings.AppConfig.MutableResourcePathPrefixMapping()->AddRules();
+        alias->SetSrc("/alias");
+        alias->SetDst("/Root");
+        TKikimrRunner kikimr(settings);
         auto session =
             kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         PrepareTables(session);
         const auto expected = ExpectedDigest(NDigest::EAlgorithm::CityHash64);
-        for (TStringBuf table : {"`/Root/digest_a`", "db.digest_a"}) {
+        for (TStringBuf table : {"`/Root/digest_a`", "`/alias/digest_a`", "db.digest_a"}) {
             const auto result = QueryChecksum(session, table);
             AssertDigest(ReadChecksum(result.GetResultSet(0)), expected);
+        }
+        NOperation::TOperationClient operations(kikimr.GetDriver());
+        const auto list = operations.List<TChecksumOperation>().GetValueSync();
+        UNIT_ASSERT_C(list.IsSuccess(), list.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(list.GetList().size(), 3);
+        for (const auto& op : list.GetList()) {
+            UNIT_ASSERT_VALUES_EQUAL(op.Metadata().Path, "/Root/digest_a");
         }
         const auto use = QueryChecksum(session, "digest_a", {}, "USE db;\n");
         AssertDigest(ReadChecksum(use.GetResultSet(0)), expected);
@@ -381,6 +433,262 @@ Y_UNIT_TEST_SUITE(Digest) {
         }
     }
 
+    Y_UNIT_TEST(SessionlessChecksumOfSystemViewAtSessionLimit) {
+        auto settings = ChecksumTableSettings();
+        settings.FeatureFlags.SetEnableScriptExecutionOperations(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetSessionsLimitPerNode(1);
+        TKikimrRunner kikimr(settings);
+        auto scan = kikimr.GetTableClient().StreamExecuteScanQuery(
+            "CHECKSUM TABLE `/Root/.sys/partition_stats`;").GetValueSync();
+        UNIT_ASSERT_C(scan.IsSuccess(), scan.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(StreamResultToYson(scan), "CityHash64");
+        NOperation::TOperationClient operations(kikimr.GetDriver());
+        const auto list = operations.List<TChecksumOperation>().GetValueSync();
+        UNIT_ASSERT_C(list.IsSuccess(), list.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(list.GetList().size(), 1);
+        const auto& op = list.GetList().front();
+        UNIT_ASSERT_VALUES_EQUAL(op.Metadata().Path, "/Root/.sys/partition_stats");
+        UNIT_ASSERT(op.Ready() && op.Result());
+    }
+
+    Y_UNIT_TEST_TWIN(ChecksumOperationWhileScanning, AbortWaiter) {
+        TKikimrRunner kikimr(ChecksumTableSettings().SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto session = kikimr.RunCall([&] {
+            auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            PrepareTables(session);
+            return session;
+        });
+        NOperation::TOperationClient operations(kikimr.GetDriver());
+        const auto sql = TString("PRAGMA TablePathPrefix('/Root');\n") + ChecksumStatement("digest_a", "Sha256");
+        TBlockEvents<TEvKqp::TEvScriptResponse> lostAck(runtime, [&](const auto& ev) {
+            return AbortWaiter && IsChecksumScriptExecutionId(ev->Get()->ExecutionId);
+        });
+        auto reads = BlockDigestReads(runtime);
+        TExecDataQuerySettings settings;
+        if (AbortWaiter) {
+            settings.OperationTimeout(TDuration::Seconds(10));
+        }
+        auto future = session.ExecuteDataQuery(sql, TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx(), settings);
+        runtime.WaitFor("checksum table read", [&] { return !reads.empty(); });
+
+        const auto list = runtime.WaitFuture(operations.List<TChecksumOperation>());
+        UNIT_ASSERT_C(list.IsSuccess(), list.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(list.GetList().size(), 1);
+        const auto& id = list.GetList().front().Id();
+        auto active = runtime.WaitFuture(operations.Get<TChecksumOperation>(id));
+        UNIT_ASSERT(!active.Ready());
+        UNIT_ASSERT(!active.Result());
+        const auto scripts = runtime.WaitFuture(operations.List<NQuery::TScriptExecutionOperation>());
+        UNIT_ASSERT_C(scripts.IsSuccess(), scripts.GetIssues().ToString());
+        UNIT_ASSERT(scripts.GetList().empty());
+        const auto privateId = OperationIdFromExecutionId(MakeChecksumScriptExecutionId(*id.GetValue("id").at(0)));
+        UNIT_ASSERT_VALUES_EQUAL(runtime.WaitFuture(operations.Get<NQuery::TScriptExecutionOperation>(privateId)).Status().GetStatus(), EStatus::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(runtime.WaitFuture(kikimr.GetQueryClient().FetchScriptResults(privateId, 0)).GetStatus(), EStatus::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(runtime.WaitFuture(operations.Cancel(privateId)).GetStatus(), EStatus::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(runtime.WaitFuture(operations.Forget(privateId)).GetStatus(), EStatus::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(active.Metadata().Path, "/Root/digest_a");
+        UNIT_ASSERT_VALUES_EQUAL(runtime.WaitFuture(operations.Forget(id)).GetStatus(), EStatus::PRECONDITION_FAILED);
+
+        if (!AbortWaiter) {
+            UNIT_ASSERT(runtime.WaitFuture(operations.Cancel(id)).IsSuccess());
+        }
+        const auto caller = runtime.WaitFuture(future, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL_C(caller.GetStatus(), AbortWaiter ? EStatus::TIMEOUT : EStatus::CANCELLED,
+            caller.GetIssues().ToString());
+        if (AbortWaiter) {
+            const auto followup = runtime.WaitFuture(session.ExecuteDataQuery("SELECT 42u;", TTxControl::BeginTx().CommitTx()));
+            UNIT_ASSERT_C(followup.IsSuccess(), followup.GetIssues().ToString());
+            UNIT_ASSERT(!runtime.WaitFuture(operations.Get<TChecksumOperation>(id)).Ready());
+        }
+        reads.Stop().Unblock();
+        const auto terminal = WaitForChecksum(runtime, operations, id);
+        if (AbortWaiter) {
+            UNIT_ASSERT_VALUES_EQUAL(lostAck.size(), 1u);
+            UNIT_ASSERT(terminal.Result());
+            const auto& row = *terminal.Result();
+            AssertDigest({row.Version, TString(row.Algorithm), row.Count, TString(row.Hash)},
+                ExpectedDigest(NDigest::EAlgorithm::Sha256));
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(terminal.Status().GetStatus(), EStatus::CANCELLED);
+            UNIT_ASSERT(!terminal.Result());
+        }
+    }
+
+    Y_UNIT_TEST(ChecksumFinishesAfterClientDisconnectAndSchemeShardRestart) {
+        TKikimrRunner kikimr(ChecksumTableSettings().SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        kikimr.RunCall([&] {
+            auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            PrepareTables(session);
+            return true;
+        });
+
+        ui32 scans = 0;
+        const auto observer = runtime.AddObserver<TEvKqp::TEvQueryRequest>([&](const auto& ev) {
+            if (ev->Recipient == MakeKqpProxyID(runtime.GetNodeId()) &&
+                ev->Get()->GetType() == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT && ev->Get()->GetQuery().Contains("CHECKSUM TABLE")) {
+                ++scans;
+            }
+        });
+        auto reads = BlockDigestReads(runtime);
+        auto stream = kikimr.GetQueryClient().StreamExecuteQuery(ChecksumStatement("digest_a"),
+            NQuery::TTxControl::BeginTx().CommitTx());
+        runtime.WaitFor("background checksum reading", [&] { return !reads.empty(); });
+        auto iterator = runtime.WaitFuture(stream);
+        UNIT_ASSERT_C(iterator.IsSuccess(), iterator.GetIssues().ToString());
+        iterator.Cancel();
+        UNIT_ASSERT(!runtime.WaitFuture(iterator.ReadNext()).IsSuccess());
+
+        NOperation::TOperationClient operations(kikimr.GetDriver());
+        const auto list = runtime.WaitFuture(operations.List<TChecksumOperation>());
+        UNIT_ASSERT_C(list.IsSuccess(), list.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(list.GetList().size(), 1);
+        const auto& op = list.GetList().front();
+        UNIT_ASSERT(!op.Ready());
+        // Lose the original observer as well as the registry. Only a new observer can publish the result.
+        using NSchemeShard::TEvChecksum;
+        TBlockEvents<TEvChecksum::TEvUpdateRequest> updates(runtime, [](const auto& ev) {
+            return !ev->Get()->Record.HasRecoveryCookie();
+        });
+        RebootTablet(runtime, Tests::SchemeRoot, runtime.AllocateEdgeActor());
+        reads.Stop().Unblock();
+        runtime.SimulateSleep(TEvChecksum::WorkerLease);
+        const auto completed = WaitForChecksum(runtime, operations, op.Id());
+        UNIT_ASSERT_VALUES_EQUAL(scans, 1u);
+        UNIT_ASSERT(completed.Metadata().BytesProcessed.value_or(0) > 0);
+        const auto expected = ExpectedDigest(NDigest::EAlgorithm::CityHash64);
+        AssertOperationDigest(completed, {NDigest::TState::Version, "CityHash64", expected.GetCount(), HexEncode(expected.GetHashBytes())});
+    }
+
+    Y_UNIT_TEST_TWIN(ChecksumResourcePool, PoolDeadline) {
+        auto settings = ChecksumTableSettings().SetUseRealThreads(false);
+        settings.FeatureFlags.SetEnableResourcePools(true);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto session = kikimr.RunCall([&] {
+            auto tables = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            PrepareTables(tables);
+            auto client = kikimr.GetQueryClient();
+            const auto create = client.ExecuteQuery(
+                "CREATE RESOURCE POOL checksums WITH (concurrent_query_limit = 1, query_cancel_after_seconds = 30);",
+                NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+            return client.GetSession().GetValueSync().GetSession();
+        });
+
+        NOperation::TOperationClient operations(kikimr.GetDriver());
+        const auto cancelWaiter = [&] {
+            auto cancel = MakeHolder<TEvKqp::TEvCancelQueryRequest>();
+            cancel->Record.MutableRequest()->SetSessionId(TString(session.GetId()));
+            runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), runtime.AllocateEdgeActor(), cancel.Release()));
+        };
+        if (!PoolDeadline) {
+            TBlockEvents<NWorkloadManager::TEvContinueRequest> admission(runtime, [](const auto& ev) {
+                return ev->Get()->PoolId == "checksums";
+            });
+            auto queued = session.ExecuteQuery(ChecksumStatement("digest_a"), NQuery::TTxControl::BeginTx().CommitTx(),
+                NQuery::TExecuteQuerySettings().ResourcePool("checksums"));
+            runtime.WaitFor("checksum waiting for admission", [&] { return !admission.empty(); });
+            const auto list = runtime.WaitFuture(operations.List<TChecksumOperation>());
+            UNIT_ASSERT_C(list.IsSuccess(), list.GetIssues().ToString());
+            UNIT_ASSERT(list.GetList().empty());
+            cancelWaiter();
+            UNIT_ASSERT_VALUES_EQUAL(runtime.WaitFuture(queued).GetStatus(), EStatus::CANCELLED);
+            admission.Stop().Unblock();
+        }
+
+        auto reads = BlockDigestReads(runtime);
+        auto query = session.ExecuteQuery(ChecksumStatement("digest_a"), NQuery::TTxControl::BeginTx().CommitTx(),
+            NQuery::TExecuteQuerySettings().ResourcePool("checksums"));
+        runtime.WaitFor("pooled checksum scanning", [&] { return !reads.empty(); });
+        reads.Stop();
+        const auto admitted = runtime.WaitFuture(operations.List<TChecksumOperation>());
+        UNIT_ASSERT_C(admitted.IsSuccess(), admitted.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(admitted.GetList().size(), 1);
+        UNIT_ASSERT(!admitted.GetList().front().Ready());
+        if (PoolDeadline) {
+            cancelWaiter();
+            UNIT_ASSERT_VALUES_EQUAL(runtime.WaitFuture(query).GetStatus(), EStatus::CANCELLED);
+            const auto& id = admitted.GetList().front().Id();
+            UNIT_ASSERT(!runtime.WaitFuture(operations.Get<TChecksumOperation>(id)).Ready());
+            UNIT_ASSERT_VALUES_EQUAL(WaitForChecksum(runtime, operations, id).Status().GetStatus(), EStatus::CANCELLED);
+            reads.Unblock();
+        } else {
+            reads.Unblock();
+            const auto result = runtime.WaitFuture(query);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            AssertDigest(ReadChecksum(result.GetResultSet(0)), ExpectedDigest(NDigest::EAlgorithm::CityHash64));
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ChecksumOperationFirstOnlySchema, Arrow) {
+        TKikimrRunner kikimr(ChecksumTableSettings());
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        PrepareTables(session);
+        const auto format = Arrow ? TResultSet::EFormat::Arrow : TResultSet::EFormat::Value;
+        const auto result = kikimr.GetQueryClient().ExecuteQuery(ChecksumStatement("digest_a", "Sha256"),
+            NQuery::TTxControl::BeginTx().CommitTx(),
+            NQuery::TExecuteQuerySettings().Format(format).SchemaInclusionMode(NQuery::ESchemaInclusionMode::FirstOnly)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
+        const auto& rows = result.GetResultSet(0);
+        UNIT_ASSERT_VALUES_EQUAL(TArrowAccessor::Format(rows), format);
+        if (Arrow) {
+            UNIT_ASSERT(!TArrowAccessor::GetArrowSchema(rows).empty());
+            UNIT_ASSERT_VALUES_EQUAL(TArrowAccessor::GetArrowBatches(rows).size(), 1);
+        } else {
+            AssertDigest(ReadChecksum(rows), ExpectedDigest(NDigest::EAlgorithm::Sha256));
+        }
+        NOperation::TOperationClient operations(kikimr.GetDriver());
+        const auto list = operations.List<TChecksumOperation>().GetValueSync();
+        UNIT_ASSERT_C(list.IsSuccess(), list.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(list.GetList().size(), 1);
+        const auto expected = ExpectedDigest(NDigest::EAlgorithm::Sha256);
+        AssertOperationDigest(list.GetList().front(),
+            {NDigest::TState::Version, "Sha256", expected.GetCount(), HexEncode(expected.GetHashBytes())});
+    }
+
+    Y_UNIT_TEST(PreparedChecksumOperationLifecycle) {
+        TKikimrRunner kikimr(ChecksumTableSettings());
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        PrepareTables(session);
+        NOperation::TOperationClient operations(kikimr.GetDriver());
+
+        const auto prepare = session.PrepareDataQuery(ChecksumStatement("digest_empty", "Sha256")).GetValueSync();
+        UNIT_ASSERT_C(prepare.IsSuccess(), prepare.GetIssues().ToString());
+        QueryDigest(session, "digest_a", "Sha256");
+        const auto empty = operations.List<TChecksumOperation>().GetValueSync();
+        UNIT_ASSERT_C(empty.IsSuccess(), empty.GetIssues().ToString());
+        UNIT_ASSERT(empty.GetList().empty());
+
+        auto prepared = prepare.GetQuery();
+        const auto data = prepared.Execute(TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(data.IsSuccess(), data.GetIssues().ToString());
+        const auto digest = ReadChecksum(data.GetResultSet(0));
+        AssertDigest(digest, NDigest::TState(NDigest::EAlgorithm::Sha256));
+        const auto second = prepared.Execute(TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(second.IsSuccess(), second.GetIssues().ToString());
+
+        const auto page = operations.List<TChecksumOperation>(1).GetValueSync();
+        UNIT_ASSERT_C(page.IsSuccess(), page.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(page.GetList().size(), 1);
+        UNIT_ASSERT(!page.NextPageToken().empty());
+        const auto next = operations.List<TChecksumOperation>(1, page.NextPageToken()).GetValueSync();
+        UNIT_ASSERT_C(next.IsSuccess(), next.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(next.GetList().size(), 1);
+        UNIT_ASSERT(next.NextPageToken().empty());
+        UNIT_ASSERT_VALUES_UNEQUAL(page.GetList()[0].Id().ToString(), next.GetList()[0].Id().ToString());
+
+        const auto& id = page.GetList()[0].Id();
+        auto op = operations.Get<TChecksumOperation>(id).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(op.Metadata().Path, "/Root/digest_empty");
+        AssertOperationDigest(op, digest);
+        UNIT_ASSERT(operations.Cancel(id).GetValueSync().IsSuccess());
+        UNIT_ASSERT(operations.Forget(id).GetValueSync().IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(operations.Get<TChecksumOperation>(id).GetValueSync().Status().GetStatus(), EStatus::NOT_FOUND);
+    }
+
     Y_UNIT_TEST(CommandQueryService) {
         TKikimrRunner kikimr(ChecksumTableSettings());
         auto session =
@@ -416,6 +724,15 @@ Y_UNIT_TEST_SUITE(Digest) {
                      ExpectedDigest(NDigest::EAlgorithm::CityHash64));
         AssertDigest(ReadChecksum(batch.GetResultSet(1)),
                      NDigest::TState(NDigest::EAlgorithm::CityHash64));
+        const auto mixed = client.ExecuteQuery(
+            "UPSERT INTO digest_empty (key) VALUES (42ul); CHECKSUM TABLE digest_a;",
+            NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(mixed.IsSuccess(), mixed.GetIssues().ToString());
+        AssertDigest(ReadChecksum(mixed.GetResultSet(0)), ExpectedDigest(NDigest::EAlgorithm::CityHash64));
+        NOperation::TOperationClient operations(kikimr.GetDriver());
+        const auto list = operations.List<TChecksumOperation>().GetValueSync();
+        UNIT_ASSERT_C(list.IsSuccess(), list.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(list.GetList().size(), 3);
     }
 
     Y_UNIT_TEST(CommandResultRowsLimitDoesNotLimitInput) {
@@ -826,6 +1143,11 @@ Y_UNIT_TEST_SUITE(Digest) {
         const auto latest = QueryChecksum(session, "digest_a", "Sha256");
         UNIT_ASSERT(ReadChecksum(latest.GetResultSet(0)).Hash !=
                     ReadChecksum(first.GetResultSet(0)).Hash);
+        NOperation::TOperationClient operations(kikimr.GetDriver());
+        const auto list = operations.List<TChecksumOperation>().GetValueSync();
+        UNIT_ASSERT_C(list.IsSuccess(), list.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(list.GetList().size(), 1);
+        AssertOperationDigest(list.GetList().front(), ReadChecksum(latest.GetResultSet(0)));
     }
 
     Y_UNIT_TEST(CommandRequiresTableReadPermission) {
@@ -839,13 +1161,14 @@ Y_UNIT_TEST_SUITE(Digest) {
             session.ExecuteSchemeQuery("ALTER TABLE digest_a ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES')").GetValueSync();
         UNIT_ASSERT_C(feed.IsSuccess(), feed.GetIssues().ToString());
         const TString subject = "checksum_reader@builtin";
+        const TString anotherReader = "checksum_other_reader@builtin";
         const auto connect =
             kikimr.GetSchemeClient()
                 .ModifyPermissions(
                     "/Root",
-                    NYdb::NScheme::TModifyPermissionsSettings().AddGrantPermissions(
-                        NYdb::NScheme::TPermissions(subject,
-                                                    {"ydb.database.connect"})))
+                    NYdb::NScheme::TModifyPermissionsSettings()
+                        .AddGrantPermissions(NYdb::NScheme::TPermissions(subject, {"ydb.database.connect"}))
+                        .AddGrantPermissions(NYdb::NScheme::TPermissions(anotherReader, {"ydb.database.connect"})))
                 .GetValueSync();
         UNIT_ASSERT_C(connect.IsSuccess(), connect.GetIssues().ToString());
         WaitForProxy(kikimr, subject);
@@ -878,6 +1201,30 @@ Y_UNIT_TEST_SUITE(Digest) {
                                          "/Root/digest_a");
         const auto allowed = QueryChecksum(reader, "digest_a");
         AssertDigest(ReadChecksum(allowed.GetResultSet(0)), ExpectedDigest(NDigest::EAlgorithm::CityHash64));
+        NOperation::TOperationClient owned(kikimr.GetDriver(), TCommonClientSettings().AuthToken(subject));
+        const auto list = owned.List<TChecksumOperation>().GetValueSync();
+        UNIT_ASSERT_C(list.IsSuccess(), list.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(list.GetList().size(), 1);
+        const auto& id = list.GetList().front().Id();
+        AssertOperationDigest(owned.Get<TChecksumOperation>(id).GetValueSync(), ReadChecksum(allowed.GetResultSet(0)));
+
+        WaitForProxy(kikimr, anotherReader);
+        NOperation::TOperationClient other(kikimr.GetDriver(), TCommonClientSettings().AuthToken(anotherReader));
+        const auto hidden = other.List<TChecksumOperation>().GetValueSync();
+        UNIT_ASSERT_C(hidden.IsSuccess(), hidden.GetIssues().ToString());
+        UNIT_ASSERT(hidden.GetList().empty());
+        UNIT_ASSERT_VALUES_EQUAL(other.Get<TChecksumOperation>(id).GetValueSync().Status().GetStatus(), EStatus::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(other.Cancel(id).GetValueSync().GetStatus(), EStatus::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(other.Forget(id).GetValueSync().GetStatus(), EStatus::NOT_FOUND);
+
+        NOperation::TOperationClient admin(kikimr.GetDriver());
+        const auto all = admin.List<TChecksumOperation>().GetValueSync();
+        UNIT_ASSERT_C(all.IsSuccess(), all.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(all.GetList().size(), 1);
+        AssertOperationDigest(admin.Get<TChecksumOperation>(id).GetValueSync(), ReadChecksum(allowed.GetResultSet(0)));
+        UNIT_ASSERT(admin.Cancel(id).GetValueSync().IsSuccess());
+        UNIT_ASSERT(admin.Forget(id).GetValueSync().IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(owned.Get<TChecksumOperation>(id).GetValueSync().Status().GetStatus(), EStatus::NOT_FOUND);
 
         const TString publish = "CHECKSUM TABLE digest_a WITH (PUBLISH_TO_CHANGEFEEDS = ('feed'))";
         const auto denied = reader.ExecuteDataQuery(publish, TTxControl::BeginTx().CommitTx()).GetValueSync();

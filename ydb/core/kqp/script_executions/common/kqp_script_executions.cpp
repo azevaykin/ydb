@@ -2,6 +2,8 @@
 
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/tx/schemeshard/schemeshard_checksum.h>
+#include <ydb/core/util/ulid.h>
 
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
 #include <ydb/public/sdk/cpp/src/library/operation_id/protos/operation_id.pb.h>
@@ -13,6 +15,22 @@
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 namespace NKikimr::NKqp {
+
+TString MakeChecksumScriptExecutionId(TStringBuf textualUlid) {
+    return TStringBuilder() << ChecksumScriptExecutionPrefix << textualUlid;
+}
+
+bool IsChecksumScriptExecutionId(TStringBuf executionId) {
+    return executionId.StartsWith(ChecksumScriptExecutionPrefix);
+}
+
+bool ChecksumScriptStartExpired(TStringBuf executionId, TInstant now) {
+    if (!executionId.SkipPrefix(ChecksumScriptExecutionPrefix)) {
+        return false;
+    }
+    TULID id;
+    return !id.ParseString(executionId) || now >= id.GetTime() + NSchemeShard::TEvChecksum::WorkerLease;
+}
 
 std::string ScriptExecutionOperationFromExecutionId(const std::string& executionId) {
     NOperationId::TOperationId operationId;

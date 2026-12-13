@@ -13,6 +13,7 @@
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/util/proto_duration.h>
+#include <ydb/core/util/ulid.h>
 
 #include <ydb/library/table_creator/table_creator.h>
 #include <ydb/library/testlib/common/test_utils.h>
@@ -168,8 +169,9 @@ struct TScriptExecutionsYdbSetup {
     }
 
     TEvKqp::TEvScriptResponse::TPtr RunQueryInDb(const TString& query = "SELECT 42", TDuration resultsTtl = TestResultsTtl,
-        const std::vector<NKikimrKqp::TScriptExecutionRetryState::TMapping> retryMapping = {}) {
+        const std::vector<NKikimrKqp::TScriptExecutionRetryState::TMapping> retryMapping = {}, std::optional<TString> executionId = {}) {
         auto ev = MakeHolder<TEvKqp::TEvScriptRequest>();
+        ev->ExecutionId = std::move(executionId);
         ev->Record = GetQueryRequest(query);
         ev->ResultsTtl = resultsTtl;
         ev->RetryMapping = retryMapping;
@@ -589,6 +591,44 @@ public:
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
+    Y_UNIT_TEST(RepeatedChecksumSubmissionKeepsTheOriginalScript) {
+        TScriptExecutionsYdbSetup ydb;
+        const auto publicId = ydb.CheckRunQueryInDb();
+        auto* runtime = ydb.GetRuntime();
+        const auto executionId = MakeChecksumScriptExecutionId(TULIDGenerator().Next(runtime->GetCurrentTime()).ToString());
+        for (const TString& query : {"SELECT 1", "SELECT 2"}) {
+            const auto response = ydb.RunQueryInDb(query, TestResultsTtl, {}, executionId);
+            UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Status, Ydb::StatusIds::SUCCESS, response->Get()->Issues.ToString());
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->ExecutionId, executionId);
+        }
+
+        const auto proxy = MakeKqpProxyID(runtime->GetNodeId());
+        const auto edge = runtime->AllocateEdgeActor();
+        auto get = std::make_unique<TEvGetScriptExecutionOperation>(TestDatabase, OperationIdFromExecutionId(executionId), BUILTIN_ACL_ROOT);
+        get->AllowChecksumScript = true;
+        runtime->Send(proxy, edge, get.release());
+        const auto op = runtime->GrabEdgeEvent<TEvGetScriptExecutionOperationResponse>(edge, TestTimeout);
+        UNIT_ASSERT(op);
+        UNIT_ASSERT_VALUES_EQUAL_C(op->Get()->Status, Ydb::StatusIds::SUCCESS, op->Get()->Issues.ToString());
+        Ydb::Query::ExecuteScriptMetadata meta;
+        UNIT_ASSERT(op->Get()->Metadata && op->Get()->Metadata->UnpackTo(&meta));
+        UNIT_ASSERT_VALUES_EQUAL(meta.script_content().text(), "SELECT 1");
+
+        runtime->Send(proxy, edge, new TEvListScriptExecutionOperations(TestDatabase, 1, {}, BUILTIN_ACL_ROOT));
+        const auto listed = runtime->GrabEdgeEvent<TEvListScriptExecutionOperationsResponse>(edge, TestTimeout);
+        UNIT_ASSERT(listed);
+        UNIT_ASSERT_VALUES_EQUAL_C(listed->Get()->Status, Ydb::StatusIds::SUCCESS, listed->Get()->Issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(listed->Get()->Operations.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(listed->Get()->Operations.front().id(), ScriptExecutionOperationFromExecutionId(publicId));
+    }
+
+    Y_UNIT_TEST(ExpiredChecksumSubmissionDoesNotStartAScript) {
+        TScriptExecutionsYdbSetup ydb;
+        const auto executionId = MakeChecksumScriptExecutionId(TULID::Min().ToString());
+        const auto response = ydb.RunQueryInDb("SELECT 1", TestResultsTtl, {}, executionId);
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Status, Ydb::StatusIds::TIMEOUT, response->Get()->Issues.ToString());
+    }
+
     Y_UNIT_TEST(FetchUnpublishedResultSet) {
         TScriptExecutionsYdbSetup ydb;
         const auto executionId = ydb.CreateQueryInDb();

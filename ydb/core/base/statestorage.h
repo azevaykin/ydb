@@ -673,6 +673,10 @@ IActor* CreateBoardPublishActor(
     const TString &path, const TString &payload, const TActorId &owner, ui32 ttlMs, bool reg,
     TBoardRetrySettings boardRetrySettings = {});
 
+inline TString MakeTenantNodeEnumerationPath(const TString &tenantName) {
+    return "node+" + tenantName;
+}
+
 TString MakeEndpointsBoardPath(const TString &database);
 
 void RegisterStateStorageEventScopes(const std::shared_ptr<TEventFilter>& filter);

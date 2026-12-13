@@ -197,6 +197,7 @@ struct TKqpSessionInfo {
     std::list<TKqpSessionInfo*>::iterator IdlePos;
     TNodeId AttachedNodeId;
     TActorId AttachedRpcId;
+    mutable TActorId ChecksumWorker;
     TString QueryText;
     TString TraceId;
     ui64 QueryRequestId = 0;
@@ -261,7 +262,11 @@ class TLocalSessionsRegistry {
     std::map<std::pair<TString, TString>, TKqpSessionInfo*> OrderedSessions;
     THashMap<TActorId, TString> TargetIdIndex;
     THashSet<TString> ShutdownInFlightSessions;
-    THashMap<TString, ui32> SessionsCountPerDatabase;
+    struct TDatabaseSessions {
+        ui32 Count = 0;
+        TActorId ChecksumMetadataSession;
+    };
+    THashMap<TString, TDatabaseSessions> SessionsCountPerDatabase;
     std::vector<std::vector<TString>> ReadySessions;
     TIntrusivePtr<IRandomProvider> RandomProvider;
     std::list<TKqpSessionInfo*> IdleSessions;
@@ -312,7 +317,7 @@ public:
 
     TKqpSessionInfo* Create(const TString& sessionId, const TActorId& workerId,
         const TString& database, TKqpDbCountersPtr dbCounters, bool supportsBalancing,
-        TDuration idleDuration)
+        TDuration idleDuration, bool checksumMetadata = false)
     {
         std::vector<i32> pos(2, -1);
         pos[0] = ReadySessions[0].size();
@@ -329,7 +334,11 @@ public:
             TKqpSessionInfo(sessionId, workerId, database, dbCounters, std::move(pos),
                 sessionStartedAt + idleDuration, IdleSessions.end(), startedAt));
         OrderedSessions.emplace(std::make_pair(database, sessionId), &result.first->second);
-        SessionsCountPerDatabase[database]++;
+        auto& sessions = SessionsCountPerDatabase[database];
+        ++sessions.Count;
+        if (checksumMetadata) {
+            sessions.ChecksumMetadataSession = workerId;
+        }
         Y_ABORT_UNLESS(result.second, "Duplicate session id!");
         TargetIdIndex.emplace(workerId, sessionId);
         StartIdleCheck(&(result.first->second), idleDuration);
@@ -441,8 +450,7 @@ public:
             result.second = it->second.AttachedRpcId;
             auto counter = SessionsCountPerDatabase.find(it->second.Database);
             if (counter != SessionsCountPerDatabase.end()) {
-                counter->second--;
-                if (counter->second == 0) {
+                if (--counter->second.Count == 0) {
                     SessionsCountPerDatabase.erase(counter);
                 }
             }
@@ -474,17 +482,10 @@ public:
         return ShutdownInFlightSessions.find(sessionId) != ShutdownInFlightSessions.end();
    }
 
-    bool CheckDatabaseLimits(const TString& database, ui32 databaseLimit) {
-        auto it = SessionsCountPerDatabase.find(database);
-        if (it == SessionsCountPerDatabase.end()){
-            return true;
-        }
-
-        if (it->second + 1 <= databaseLimit) {
-            return true;
-        }
-
-        return false;
+    bool CheckDatabaseLimits(const TString& database, ui32 databaseLimit, bool checksumMetadata = false) const {
+        const auto* sessions = SessionsCountPerDatabase.FindPtr(database);
+        // Keep one metadata session available to finish a checksum even when the SQL waiter fills the quota.
+        return !sessions || sessions->Count < databaseLimit || (checksumMetadata && !FindPtr(sessions->ChecksumMetadataSession));
     }
 
     size_t size() const {

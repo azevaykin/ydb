@@ -38,16 +38,18 @@ struct TEvPrivate {
         {
         }
 
-        TEvCreateScriptOperationResponse(TString executionId, NYql::TIssues&& issues)
+        TEvCreateScriptOperationResponse(TString executionId, NYql::TIssues&& issues, bool startRunner)
             : Status(Ydb::StatusIds::SUCCESS)
             , ExecutionId(std::move(executionId))
             , Issues(std::move(issues))
+            , StartRunner(startRunner)
         {
         }
 
         const Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
         const TString ExecutionId;
         const NYql::TIssues Issues;
+        const bool StartRunner = false;
     };
 
     struct TEvLeaseCheckResult: public TEventLocal<TEvLeaseCheckResult, EvLeaseCheckResult> {

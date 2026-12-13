@@ -33,9 +33,12 @@
 
 namespace NKikimr {
 
+class TULIDGenerator;
+
 namespace NKqp {
 
 class TKqpQueryCache;
+struct TChecksumExecution;
 
 // basically it's a state that holds all the context
 // about the specific query execution.
@@ -197,6 +200,7 @@ public:
 
     TInstant StartTime;
     TInstant ContinueTime;
+    TInstant PoolAdmissionAt;
     NYql::TKikimrQueryDeadlines QueryDeadlines;
     TKqpQueryStats QueryStats;
     TCurrentQueryStatsPublisher RuntimeStats;
@@ -713,6 +717,8 @@ public:
     bool HasPreparedQuery() const {
         return RequestEv->HasPreparedQuery();
     }
+
+    std::shared_ptr<TChecksumExecution> PrepareChecksumExecution(TULIDGenerator& ulidGen) const;
 
     bool IsStreamResult() const {
         auto type = GetType();

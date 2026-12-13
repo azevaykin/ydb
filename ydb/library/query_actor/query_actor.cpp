@@ -168,7 +168,7 @@ void TQueryBase::RunCreateSession() const {
 
     Table::CreateSessionRequest request;
     Subscribe<Table::CreateSessionResponse, TEvQueryBasePrivate::TEvCreateSessionResult>(
-        DoLocalRpc<TCreateSessionRequest>(std::move(request), Database, UserToken, TActivationContext::ActorSystem(), true));
+        DoLocalRpc<TCreateSessionRequest>(std::move(request), Database, UserToken, RequestType, TActivationContext::ActorSystem(), true));
 }
 
 void TQueryBase::Handle(TEvQueryBasePrivate::TEvCreateSessionResult::TPtr& ev) {

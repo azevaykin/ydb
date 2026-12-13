@@ -6442,6 +6442,10 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
+        if (!Self->LoadChecksumOperations(db)) {
+            return false;
+        }
+
         {
             {
                 auto rowset = db.Table<Schema::FullBackups>().Range().Select();
@@ -7017,6 +7021,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             .StreamingQueriesOperations = std::move(StreamingQueriesOperationsToResume),
         });
 
+        Self->ScheduleChecksumExpiry(ctx);
         Self->ScheduleForcedCompactionProgress(ctx);
     }
 };

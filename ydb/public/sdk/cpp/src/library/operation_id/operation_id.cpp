@@ -79,6 +79,9 @@ std::string ProtoToString(const Ydb::TOperationId& proto) {
         case Ydb::TOperationId::FULL_BACKUP:
             res << "ydb://fullbackup";
             break;
+        case Ydb::TOperationId::CHECKSUM:
+            res << "ydb://checksum";
+            break;
         case Ydb::TOperationId::ANALYZE:
             res << "ydb://analyze";
             break;
@@ -354,6 +357,10 @@ TOperationId::EKind ParseKind(const std::string_view value) {
 
     if (value.starts_with("fullbackup")) {
         return TOperationId::FULL_BACKUP;
+    }
+
+    if (value == "checksum") {
+        return TOperationId::CHECKSUM;
     }
 
     if (value.starts_with("analyze")) {

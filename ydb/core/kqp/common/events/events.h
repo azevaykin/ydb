@@ -48,7 +48,10 @@ struct TEvKqp {
         NKikimrKqp::TEvKillSessionResponse, TKqpEvents::EvKillSessionResponse> {};
 
     struct TEvCreateSessionRequest : public TEventPB<TEvCreateSessionRequest,
-        NKikimrKqp::TEvCreateSessionRequest, TKqpEvents::EvCreateSessionRequest> {};
+        NKikimrKqp::TEvCreateSessionRequest, TKqpEvents::EvCreateSessionRequest> {
+        TString ChecksumParentSessionId;
+        bool ChecksumMetadata = false;
+    };
 
     struct TEvPingSessionRequest : public TEventPB<TEvPingSessionRequest,
         NKikimrKqp::TEvPingSessionRequest, TKqpEvents::EvPingSessionRequest> {};
@@ -158,6 +161,8 @@ struct TEvKqp {
         bool SaveQueryPhysicalGraph = false;
         std::optional<NKikimrKqp::TQueryPhysicalGraph> QueryPhysicalGraph;
         std::optional<TString> ExecutionId;
+        TString ChecksumParentSessionId;
+        TInstant ChecksumPoolDeadline = TInstant::Max();
         TString StreamingQueryOperationId;
         bool DisableDefaultTimeout = false;
         i64 Generation = 1;

@@ -107,6 +107,13 @@ NThreading::TFuture<TOperationsList<NTable::TAnalyzeOperation>> TOperationClient
     return List<NTable::TAnalyzeOperation>("analyze", pageSize, pageToken);
 }
 
+template NThreading::TFuture<NTable::TChecksumOperation> TOperationClient::Get(const TOperation::TOperationId& id);
+template NThreading::TFuture<NTable::TChecksumOperation> TOperationClient::Get(const TOperation::TOperationId& id, const TGetOperationSettings& settings);
+template <>
+NThreading::TFuture<TOperationsList<NTable::TChecksumOperation>> TOperationClient::List(std::uint64_t pageSize, const std::string& pageToken) {
+    return List<NTable::TChecksumOperation>("checksum", pageSize, pageToken);
+}
+
 template NThreading::TFuture<NTable::TSetNotNullOperation> TOperationClient::Get(const TOperation::TOperationId& id);
 template NThreading::TFuture<NTable::TSetNotNullOperation> TOperationClient::Get(const TOperation::TOperationId& id, const TGetOperationSettings& settings);
 template <>

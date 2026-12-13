@@ -14,8 +14,11 @@ PEERDIR(
     ydb/core/kqp/ut/common
     ydb/core/scheme/table_digest
     ydb/core/sys_view/common
+    ydb/core/testlib/actors
     ydb/library/table_digest
     ydb/library/yql/udfs/digest
+    ydb/public/sdk/cpp/src/client/arrow
+    ydb/public/sdk/cpp/src/client/operation
     contrib/libs/openssl
     library/cpp/resource
     yql/essentials/udfs/common/digest

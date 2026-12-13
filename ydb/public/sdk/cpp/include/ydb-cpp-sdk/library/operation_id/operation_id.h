@@ -33,6 +33,7 @@ public:
         ANALYZE = 15,
         SET_NOT_NULL = 16,
         REASSIGN_TABLETS = 17,
+        CHECKSUM = 18,
     };
 
     struct TData {

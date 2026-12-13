@@ -14,6 +14,7 @@ PEERDIR(
     ydb/core/base
     ydb/core/protos
     ydb/core/tx/datashard
+    ydb/core/util
     ydb/library/aclib
     ydb/library/yverify_stream
     ydb/public/api/protos

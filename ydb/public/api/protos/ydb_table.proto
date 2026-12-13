@@ -1257,6 +1257,20 @@ message AnalyzeMetadata {
     optional float progress = 5;
 }
 
+message ChecksumMetadata {
+    string path = 1;
+    string algorithm = 2;
+    optional uint64 bytes_processed = 3;    // Cumulative bytes read by the scan, if available.
+}
+
+// The same checksum row returned by the SQL statement.
+message ChecksumResult {
+    string algorithm = 1;
+    uint64 count = 2;
+    string hash = 3;                           // Uppercase hexadecimal text.
+    uint32 version = 4;
+}
+
 // Alter table with given path
 message AlterTableRequest {
     // Session identifier

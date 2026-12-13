@@ -4,6 +4,7 @@
 
 namespace NKikimr::NKqp {
 
-    NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias = true);
+    NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias = true,
+        TMaybe<bool>* standaloneChecksum = nullptr);
 
 } // namespace NKikimr::NKqp

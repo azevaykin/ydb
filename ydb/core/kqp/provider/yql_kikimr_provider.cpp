@@ -180,6 +180,7 @@ TKikimrQueryContext::TKikimrQueryContext(const NKikimr::NMiniKQL::IFunctionRegis
 TKikimrQueryContext::~TKikimrQueryContext() = default;
 
 void TKikimrQueryContext::Reset() {
+    StandaloneChecksum.Clear();
     PrepareOnly = false;
     SuppressDdlChecks = false;
     StatsMode = EKikimrStatsMode::None;

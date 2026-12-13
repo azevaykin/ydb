@@ -1,3 +1,5 @@
+* Added `NTable::TChecksumOperation` to retrieve the status and digest of a background `CHECKSUM TABLE` operation.
+
 * Added draft `TBridgeClient::SetBackupCredentials()` to install or rotate the S3 keys for a backup pile.
 
 ## v3.30.0

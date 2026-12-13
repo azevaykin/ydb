@@ -14,6 +14,7 @@
 #include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/tx/schemeshard/schemeshard_backup.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
+#include <ydb/core/tx/schemeshard/schemeshard_checksum.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export.h>
 #include <ydb/core/tx/schemeshard/schemeshard_forced_compaction.h>
 #include <ydb/core/tx/schemeshard/schemeshard_import.h>
@@ -68,6 +69,8 @@ class TListOperationsRPC
             return "[ListForcedCompactions]";
         case TOperationId::FULL_BACKUP:
             return "[ListFullBackups]";
+        case TOperationId::CHECKSUM:
+            return "[ListChecksum]";
         case TOperationId::ANALYZE:
             return "[ListAnalyze]";
         case TOperationId::SET_NOT_NULL:
@@ -97,6 +100,9 @@ class TListOperationsRPC
             return new TEvForcedCompaction::TEvListRequest(GetDatabaseName(), request.page_size(), request.page_token());
         case TOperationId::FULL_BACKUP:
             return new TEvBackup::TEvListFullBackupsRequest(GetDatabaseName(), request.page_size(), request.page_token());
+        case TOperationId::CHECKSUM:
+            return new TEvChecksum::TEvOperationRequest(
+                GetDatabaseName(), Request->GetSerializedToken(), request.page_size(), request.page_token());
         case TOperationId::SET_NOT_NULL:
             return new TEvSetColumnConstraint::TEvListRequest(GetDatabaseName(), request.page_size(), request.page_token());
         default:
@@ -405,10 +411,11 @@ class TListOperationsRPC
         Reply(response);
     }
 
-    void Handle(TEvSetColumnConstraint::TEvListResponse::TPtr& ev) {
+    template <typename TEventPtr>
+    void HandleListResponse(TEventPtr& ev) {
         const auto& record = ev->Get()->Record;
 
-        YDB_LOG_DEBUG("Handle TEvSetColumnConstraint::TEvListResponse",
+        YDB_LOG_DEBUG("Handle list operations response",
             {"logPrefix", GetLogPrefix()},
             {"selfId", this->SelfId()},
             {"txId", this->TxId},
@@ -445,6 +452,8 @@ public:
         case TOperationId::FULL_BACKUP:
         case TOperationId::SET_NOT_NULL:
             break;
+        case TOperationId::CHECKSUM:
+            return ResolveDatabase(NACLib::ConnectDatabase);
         case TOperationId::SCRIPT_EXECUTION:
             if (!CheckScriptExecutionApi()) {
                 return;
@@ -489,7 +498,8 @@ public:
             hFunc(NSchemeShard::NBackground::TEvListResponse, Handle);
             hFunc(TEvIndexBuilder::TEvListResponse, Handle);
             hFunc(TEvForcedCompaction::TEvListResponse, Handle);
-            hFunc(TEvSetColumnConstraint::TEvListResponse, Handle);
+            hFunc(TEvSetColumnConstraint::TEvListResponse, HandleListResponse);
+            hFunc(NSchemeShard::TEvChecksum::TEvResponse, HandleListResponse);
             hFunc(NKqp::TEvListScriptExecutionOperationsResponse, Handle);
             hFunc(TEvBackup::TEvListIncrementalBackupsResponse, Handle);
             hFunc(TEvBackup::TEvListBackupCollectionRestoresResponse, Handle);

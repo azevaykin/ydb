@@ -6349,6 +6349,12 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvIndexBuilder::TEvGetIndexStatsResponse, Handle);
         // } // NIndexBuilder
 
+        HFuncTraced(TEvChecksum::TEvStartRequest, Handle);
+        HFuncTraced(TEvChecksum::TEvUpdateRequest, Handle);
+        HFuncTraced(TEvChecksum::TEvOperationRequest, Handle);
+        HFuncTraced(TEvChecksum::TEvExpire, Handle);
+        HFunc(TEvStateStorage::TEvBoardInfo, Handle);
+
         // namespace NForcedCompaction {
         HFuncTraced(TEvForcedCompaction::TEvCreateRequest, Handle);
         HFuncTraced(TEvForcedCompaction::TEvGetRequest, Handle);

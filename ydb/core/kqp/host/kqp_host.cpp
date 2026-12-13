@@ -1656,7 +1656,8 @@ private:
                 settingsBuilder,
                 result.KeepInCache,
                 result.CommandTagName,
-                &effectiveSettings
+                &effectiveSettings,
+                &SessionCtx->Query().StandaloneChecksum
             );
             if (!astRes.IsOk() && isSql && SessionCtx->Config().GetEnableNewRBO()) {
                 // Forced YqlSelect translation rejects table hints before we can

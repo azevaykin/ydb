@@ -276,6 +276,7 @@ SRCS(
     schemeshard_forced_compaction__list.cpp
     schemeshard_forced_compaction__progress.cpp
     schemeshard_forced_compaction.cpp
+    schemeshard_checksum.cpp
     schemeshard_restore_incremental__forget.cpp
     schemeshard_restore_incremental__get.cpp
     schemeshard_restore_incremental__list.cpp

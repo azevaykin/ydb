@@ -1,3 +1,4 @@
+#include "kqp_checksum.h"
 #include "kqp_executer.h"
 #include "kqp_executer_impl.h"
 
@@ -11,6 +12,7 @@
 #include <ydb/core/protos/auth.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
+#include <ydb/core/tx/schemeshard/schemeshard_checksum.h>
 #include <ydb/core/tx/schemeshard/schemeshard_forced_compaction.h>
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -113,7 +115,8 @@ public:
         const TString& database, TIntrusiveConstPtr<NACLib::TUserToken> userToken, const TString& clientAddress,
         bool temporary, bool createTmpDir, bool isCreateTableAs, TString tempDirName, TIntrusivePtr<TUserRequestContext> ctx,
         bool expectsResult, TTxAllocatorState::TPtr txAlloc,
-        const TActorId& kqpTempTablesAgentActor, NWilson::TTraceId traceId, TInstant deadline)
+        const TActorId& kqpTempTablesAgentActor, NWilson::TTraceId traceId, TInstant deadline,
+        std::shared_ptr<TChecksumExecution> checksum)
         : PhyTx(phyTx)
         , QueryType(queryType)
         , QueryData(queryData)
@@ -132,10 +135,11 @@ public:
         , KqpTempTablesAgentActor(kqpTempTablesAgentActor)
         , TraceId(std::move(traceId))
         , Deadline(deadline)
+        , Checksum(std::move(checksum))
     {
         YQL_ENSURE(RequestContext);
         YQL_ENSURE(PhyTx);
-        YQL_ENSURE(PhyTx->GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME);
+        YQL_ENSURE(Checksum || PhyTx->GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME);
 
         ResponseEv = std::make_unique<TEvKqpExecuter::TEvTxResponse>(
             TxAlloc,
@@ -827,6 +831,17 @@ public:
         Become(&TKqpSchemeExecuter::ObjectExecuteState);
     }
 
+    void NavigateDatabase() {
+        auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = Database;
+        auto& entry = request->ResultSet.emplace_back();
+        entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
+        entry.Path = SplitPath(Database);
+        entry.SyncVersion = true;
+        entry.RedirectRequired = false;
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release()));
+    }
+
     void StartKillSession() {
         if (!AppData()->FeatureFlags.GetEnableKillSession()) {
             return ReplyErrorAndDie(Ydb::StatusIds::UNSUPPORTED, "KILL SESSION is disabled");
@@ -852,14 +867,7 @@ public:
                 return ReplyErrorAndDie(Ydb::StatusIds::BAD_REQUEST, "KILL SESSION requires a session ID");
         }
 
-        auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
-        request->DatabaseName = Database;
-        auto& entry = request->ResultSet.emplace_back();
-        entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-        entry.Path = SplitPath(Database);
-        entry.SyncVersion = true;
-        entry.RedirectRequired = false;
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release()));
+        NavigateDatabase();
         Become(&TKqpSchemeExecuter::KillSessionState);
         if (Deadline != TInstant::Max()) {
             const auto now = TAppData::TimeProvider->Now();
@@ -927,6 +935,11 @@ public:
     }
 
     void Bootstrap() {
+        if (Checksum) {
+            NavigateDatabase();
+            Become(&TKqpSchemeExecuter::ExecuteState);
+            return;
+        }
         const auto& schemeOp = PhyTx->GetSchemeOperation();
         if (schemeOp.HasKillSession()) {
             StartKillSession();
@@ -955,6 +968,7 @@ public:
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
                 hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, Handle);
                 hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+                hFunc(NSchemeShard::TEvChecksum::TEvResponse, Handle);
                 hFunc(NSchemeShard::TEvIndexBuilder::TEvCreateResponse, Handle);
                 hFunc(NSchemeShard::TEvForcedCompaction::TEvCreateResponse, Handle);
                 hFunc(NSchemeShard::TEvSetColumnConstraint::TEvCreateResponse, Handle);
@@ -1133,6 +1147,11 @@ public:
         }
 
         SetSchemeShardId(domainInfo->ExtractSchemeShard());
+        if (Checksum) {
+            Register(CreateChecksumJob(std::move(Checksum->Start), SchemeShardTabletId, SelfId(),
+                RequestContext->PoolId, Checksum->PoolDeadline, RequestContext->SessionId));
+            return;
+        }
 
         const auto& schemeOp = PhyTx->GetSchemeOperation();
         switch (schemeOp.GetOperationCase()) {
@@ -1411,6 +1430,44 @@ public:
         NTabletPipe::SendData(SelfId(), SchemePipeActorId_, ev.release(), 0, NWilson::TTraceId(TraceId));
     }
 
+    void Handle(NSchemeShard::TEvChecksum::TEvResponse::TPtr& ev) {
+        auto& reply = ev->Get()->Record;
+        if (reply.GetStatus() != Ydb::StatusIds::SUCCESS) {
+            return ReplyErrorAndDie(reply.GetStatus(), reply.MutableIssues());
+        }
+        auto& op = *reply.MutableOperation();
+        YQL_ENSURE(op.HasEndTimeUs());
+        if (op.GetStatus() != Ydb::StatusIds::SUCCESS) {
+            return ReplyErrorAndDie(op.GetStatus(), op.MutableIssues());
+        }
+
+        auto guard = TxAlloc->TypeEnv.BindAllocator();
+        ResponseEv->InitTxResult(PhyTx);
+        auto& result = ResponseEv->GetTxResults().at(0);
+        YQL_ENSURE(op.HasResult());
+        const auto& digest = op.GetResult();
+        NUdf::TUnboxedValue* cells = nullptr;
+        auto row = TxAlloc->HolderFactory.CreateDirectArrayHolder(4, cells);
+        // MiniKQL struct members are stored in name order.
+        cells[0] = NMiniKQL::MakeString(digest.algorithm());
+        cells[1] = NUdf::TUnboxedValuePod(digest.count());
+        cells[2] = NMiniKQL::MakeString(digest.hash());
+        cells[3] = NUdf::TUnboxedValuePod(digest.version());
+        result.Rows.emplace_back(std::move(row));
+        if (Checksum->StreamFormat) {
+            auto stream = std::make_unique<TEvKqpExecuter::TEvStreamData>();
+            stream->Record.SetSeqNo(1);
+            stream->Record.SetQueryResultIndex(0);
+            stream->Record.SetChannelId(0);
+            stream->Record.SetFinished(true);
+            result.FillYdb(stream->Record.MutableResultSet(), *Checksum->StreamFormat, true, {});
+            Send(Target, stream.release());
+        }
+        ResponseEv->Record.MutableResponse()->SetStatus(Ydb::StatusIds::SUCCESS);
+        Send(Target, ResponseEv.release());
+        PassAway();
+    }
+
     void HandleExecute(TEvPrivate::TEvResult::TPtr& ev) {
         auto& response = *ResponseEv->Record.MutableResponse();
 
@@ -1578,6 +1635,7 @@ private:
     const TInstant Deadline;
     TString KillSessionId;
     TActorId AnalyzeActorId;
+    std::shared_ptr<TChecksumExecution> Checksum;
 };
 
 } // namespace
@@ -1589,12 +1647,12 @@ IActor* CreateKqpSchemeExecuter(
     bool temporary, bool createTmpDir, bool isCreateTableAs,
     TString tempDirName, TIntrusivePtr<TUserRequestContext> ctx,
     bool expectsResult, TTxAllocatorState::TPtr txAlloc, const TActorId& kqpTempTablesAgentActor,
-    NWilson::TTraceId traceId, TInstant deadline)
+    NWilson::TTraceId traceId, TInstant deadline, std::shared_ptr<TChecksumExecution> checksum)
 {
     return new TKqpSchemeExecuter(
         phyTx, queryType, queryData, target, requestType, database, userToken, clientAddress,
         temporary, createTmpDir, isCreateTableAs, tempDirName, std::move(ctx),
-        expectsResult, std::move(txAlloc), kqpTempTablesAgentActor, std::move(traceId), deadline);
+        expectsResult, std::move(txAlloc), kqpTempTablesAgentActor, std::move(traceId), deadline, std::move(checksum));
 }
 
 } // namespace NKikimr::NKqp

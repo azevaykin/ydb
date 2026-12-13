@@ -19,6 +19,7 @@
 #include <ydb/services/workload_manager/gateway.h>
 #include <ydb/core/kqp/common/simple/mvcc_version.h>
 #include <ydb/core/kqp/compile_service/kqp_compile_service.h>
+#include <ydb/core/kqp/executer_actor/kqp_checksum.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/kqp/executer_actor/kqp_locks_helper.h>
 #include <ydb/core/kqp/executer_actor/kqp_partitioned_executer.h>
@@ -335,6 +336,7 @@ public:
         Y_VALIDATE(!QueryState->UserRequestContext->PoolConfig,
             "Cannot send to workload manager: PoolConfig is already resolved");
 
+        QueryState->PoolAdmissionAt = TActivationContext::Now();
         QueryState->AdmissionSpan = MakeQueryPhaseTraceSpan(TComponentTracingLevels::TQueryProcessor::Basic,
             QueryState->KqpSessionSpan.GetTraceId(), {
                 .Name = "Queued",
@@ -1284,6 +1286,26 @@ public:
                 QueryState->IsStreamResult(), QueryState->GetFormatsSettings(), *QueryState->UserRequestContext, QueryState->GetStatsMode()));
             ++QueryState->CurrentTx;
             QueryState->Commited = QueryState->Commit;
+            co_return;
+        }
+
+        if (auto checksum = QueryState->PrepareChecksumExecution(UlidGen)) {
+            // The scan enters the same pool under its own session. Release the foreground slot first.
+            if (QueryState->PoolHandlerActor) {
+                ReleaseResourcePool();
+                auto reply = co_await ActorWaitForEvent<NWorkloadManager::TEvCleanupResponse>(0);
+                if (CurrentStateFunc() == &TThis::CleanupState) {
+                    co_return HandleCleanup(reply);
+                }
+                CleanupCtx.reset();
+                if (reply->Get()->Status != Ydb::StatusIds::SUCCESS && reply->Get()->Status != Ydb::StatusIds::NOT_FOUND) {
+                    co_return ReplyQueryError(reply->Get()->Status, "", MessageFromIssues(reply->Get()->Issues));
+                }
+            }
+            const auto& plan = QueryState->PreparedQuery->GetPhysicalQuery();
+            QueryState->CurrentTx = plan.GetResultBindings(0).GetTxResultBinding().GetTxIndex();
+            QueryState->Commited = true;
+            SendToSchemeExecuter(QueryState->PreparedQuery->GetPhyTx(QueryState->CurrentTx), std::move(checksum));
             co_return;
         }
 
@@ -2459,7 +2481,7 @@ public:
         }
     }
 
-    void SendToSchemeExecuter(const TKqpPhyTxHolder::TConstPtr& tx) {
+    void SendToSchemeExecuter(const TKqpPhyTxHolder::TConstPtr& tx, std::shared_ptr<TChecksumExecution> checksum = {}) {
         YQL_ENSURE(QueryState);
 
         auto userToken = QueryState->UserToken;
@@ -2485,7 +2507,8 @@ public:
             temporary, /* createTmpDir */ temporary && !TempTablesState.NeedCleaning,
             QueryState->IsCreateTableAs(), TempTablesState.TempDirName, QueryState->UserRequestContext,
             expectsResult, expectsResult ? QueryState->QueryData->GetAllocState() : nullptr,
-            KqpTempTablesAgentActor, QueryState->KqpSessionSpan.GetTraceId(), QueryState->QueryDeadlines.TimeoutAt);
+            KqpTempTablesAgentActor, QueryState->KqpSessionSpan.GetTraceId(), QueryState->QueryDeadlines.TimeoutAt,
+            std::move(checksum));
 
         ExecuterId = RegisterWithSameMailbox(executerActor);
 
@@ -4028,6 +4051,23 @@ public:
         Cleanup(true);
     }
 
+    void ReleaseResourcePool() {
+        if (!CleanupCtx) {
+            CleanupCtx.reset(new TKqpCleanupCtx);
+        }
+        CleanupCtx->IsWaitingForWorkloadServiceCleanup = true;
+
+        const auto& stats = QueryState->QueryStats;
+        auto event = std::make_unique<NWorkloadManager::TEvCleanupRequest>(
+            QueryState->UserRequestContext->DatabaseId, SessionId, QueryState->UserRequestContext->PoolId,
+            TDuration::MicroSeconds(stats.DurationUs), TDuration::MicroSeconds(stats.WorkerCpuTimeUs)
+        );
+
+        auto forwardId = NWorkloadManager::MakeServiceId(SelfId().NodeId());
+        Send(new IEventHandle(*QueryState->PoolHandlerActor, SelfId(), event.release(), IEventHandle::FlagForwardOnNondelivery, 0, &forwardId));
+        QueryState->PoolHandlerActor = Nothing();
+    }
+
     void Cleanup(bool isFinal = false) {
         isFinal = isFinal || QueryState && !QueryState->KeepSession;
 
@@ -4064,8 +4104,9 @@ public:
             Send(*WorkerId, ev.release());
             WorkerId.reset();
 
-            YQL_ENSURE(!CleanupCtx);
-            CleanupCtx.reset(new TKqpCleanupCtx);
+            if (!CleanupCtx) {
+                CleanupCtx.reset(new TKqpCleanupCtx);
+            }
             CleanupCtx->IsWaitingForWorkerToClose = true;
         }
 
@@ -4078,21 +4119,7 @@ public:
         }
 
         if (QueryState && QueryState->PoolHandlerActor) {
-            if (!CleanupCtx) {
-                CleanupCtx.reset(new TKqpCleanupCtx);
-            }
-            CleanupCtx->Final = isFinal;
-            CleanupCtx->IsWaitingForWorkloadServiceCleanup = true;
-
-            const auto& stats = QueryState->QueryStats;
-            auto event = std::make_unique<NWorkloadManager::TEvCleanupRequest>(
-                QueryState->UserRequestContext->DatabaseId, SessionId, QueryState->UserRequestContext->PoolId,
-                TDuration::MicroSeconds(stats.DurationUs), TDuration::MicroSeconds(stats.WorkerCpuTimeUs)
-            );
-
-            auto forwardId = NWorkloadManager::MakeServiceId(SelfId().NodeId());
-            Send(new IEventHandle(*QueryState->PoolHandlerActor, SelfId(), event.release(), IEventHandle::FlagForwardOnNondelivery, 0, &forwardId));
-            QueryState->PoolHandlerActor = Nothing();
+            ReleaseResourcePool();
         }
 
         if (QueryState && QueryState->IsSingleNodeExecution()) {

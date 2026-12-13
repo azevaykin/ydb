@@ -19,6 +19,17 @@ TEST(OperationIdTest, ConvertKindOnly) {
     ASSERT_EQ(newProto.GetProto().data_size(), 0);
 }
 
+TEST(OperationIdTest, Checksum) {
+    using namespace NKikimr::NOperationId;
+    TOperationId id;
+    id.SetKind(TOperationId::CHECKSUM);
+    id.AddOptionalValue("id", "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    EXPECT_EQ(id.ToString(), "ydb://checksum/18?id=01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    const TOperationId decoded(id.ToString());
+    EXPECT_EQ(decoded.GetKind(), ParseKind("checksum"));
+    EXPECT_EQ(*decoded.GetValue("id").at(0), "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+}
+
 TEST(OperationIdTest, ReassignTablets) {
     NKikimr::NOperationId::TOperationId id;
     id.SetKind(NKikimr::NOperationId::TOperationId::REASSIGN_TABLETS);

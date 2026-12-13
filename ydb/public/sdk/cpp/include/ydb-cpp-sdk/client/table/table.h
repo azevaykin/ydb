@@ -673,6 +673,32 @@ private:
     TMetadata Metadata_;
 };
 
+class TChecksumOperation : public TOperation {
+public:
+    using TOperation::TOperation;
+    TChecksumOperation(TStatus&& status, Ydb::Operations::Operation&& operation);
+
+    struct TMetadata {
+        std::string Path;
+        std::string Algorithm;
+        std::optional<uint64_t> BytesProcessed;
+    };
+
+    struct TResult {
+        std::string Algorithm;
+        uint64_t Count;
+        std::string Hash;
+        uint32_t Version;
+    };
+
+    const TMetadata& Metadata() const;
+    const std::optional<TResult>& Result() const;
+
+private:
+    TMetadata Metadata_;
+    std::optional<TResult> Result_;
+};
+
 class TAnalyzeOperation : public TOperation {
 public:
     using TOperation::TOperation;

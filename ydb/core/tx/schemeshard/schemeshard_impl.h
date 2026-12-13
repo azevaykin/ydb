@@ -9,6 +9,7 @@
 #include "schemeshard__operation.h"
 #include "schemeshard__stats.h"
 #include "schemeshard_backup.h"
+#include "schemeshard_checksum.h"
 #include "schemeshard_set_column_constraint.h"
 #include "schemeshard_domain_links.h"
 #include "schemeshard_export.h"
@@ -29,6 +30,7 @@
 
 #include <ydb/core/base/channel_profiles.h>
 #include <ydb/core/base/hive.h>
+#include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/storage_pools.h>
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/base/tx_processing.h>
@@ -2259,6 +2261,23 @@ public:
         const TPathId& tablePathId,
         const TVector<TShardIdx>& srcShardIdxs,
         const TVector<TShardIdx>& dstShardIdxs);
+
+    struct TTxChecksum;
+    TMap<TString, NKikimrChecksum::TStoredOperation, std::greater<TString>> ChecksumOperations;
+    TSet<std::pair<ui64, TString>> ChecksumDeadlines;
+    TInstant ChecksumExpiryScheduledAt;
+    THashMap<TString, TVector<THolder<TEvChecksum::TEvRecoverRequest>>> ChecksumNodeLookups;
+
+    bool LoadChecksumOperations(NIceDb::TNiceDb& db);
+    void ScheduleChecksumExpiry(const TActorContext& ctx);
+    void PersistChecksumOperation(NKikimrChecksum::TStoredOperation& stored, TInstant deadline, NIceDb::TNiceDb& db);
+    void ForgetChecksumOperation(const TString& id, NIceDb::TNiceDb& db);
+
+    void Handle(TEvChecksum::TEvStartRequest::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvChecksum::TEvUpdateRequest::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvChecksum::TEvOperationRequest::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvChecksum::TEvExpire::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev, const TActorContext& ctx);
 
     NTabletFlatExecutor::ITransaction* CreateTxCreateForcedCompaction(TEvForcedCompaction::TEvCreateRequest::TPtr& ev);
     NTabletFlatExecutor::ITransaction* CreateTxGetForcedCompaction(TEvForcedCompaction::TEvGetRequest::TPtr& ev);

@@ -313,6 +313,31 @@ namespace {
         row.FreeText(freeText);
     }
 
+    TPrettyTable MakeTable(const NYdb::NTable::TChecksumOperation&) {
+        return TPrettyTable({"id", "ready", "status", "table", "algorithm", "bytes processed", "count", "hash", "version"});
+    }
+
+    void PrettyPrint(const NYdb::NTable::TChecksumOperation& operation, TPrettyTable& table) {
+        const auto& status = operation.Status();
+        const auto& metadata = operation.Metadata();
+        auto& row = table.AddRow();
+        row.Column(0, operation.Id().ToString())
+            .Column(1, operation.Ready() ? "true" : "false")
+            .Column(2, status.GetStatus() == NYdb::EStatus::STATUS_UNDEFINED ? "" : ToString(status.GetStatus()))
+            .Column(3, metadata.Path)
+            .Column(4, metadata.Algorithm);
+        if (metadata.BytesProcessed) {
+            row.Column(5, *metadata.BytesProcessed);
+        }
+        if (const auto& result = operation.Result()) {
+            row.Column(6, result->Count).Column(7, result->Hash).Column(8, result->Version);
+        }
+        TStringBuilder freeText;
+        AppendIssues(status, freeText);
+        AppendOperationInfo(operation, freeText);
+        row.FreeText(freeText);
+    }
+
     TPrettyTable MakeTable(const NYdb::NTable::TAnalyzeOperation&) {
         return TPrettyTable({"id", "ready", "status", "state", "progress", "paths", "in_progress", "done"});
     }
@@ -656,6 +681,14 @@ void PrintOperation(const NYdb::NTable::TAnalyzeOperation& operation, EDataForma
 }
 
 void PrintOperationsList(const NOperation::TOperationsList<NYdb::NTable::TAnalyzeOperation>& operations, EDataFormat format) {
+    PrintOperationsListImpl(operations, format);
+}
+
+void PrintOperation(const NYdb::NTable::TChecksumOperation& operation, EDataFormat format) {
+    PrintOperationImpl(operation, format);
+}
+
+void PrintOperationsList(const NOperation::TOperationsList<NYdb::NTable::TChecksumOperation>& operations, EDataFormat format) {
     PrintOperationsListImpl(operations, format);
 }
 

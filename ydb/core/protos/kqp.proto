@@ -339,6 +339,7 @@ message TPreparedQuery {
     repeated TParameterDescription Parameters = 4;
     optional string Text = 5;
     optional NKqpProto.TKqpPhyQuery PhysicalQuery = 6;
+    optional Ydb.Table.ChecksumMetadata ChecksumTable = 7;
 };
 
 message TQueryResponsePgInfo {

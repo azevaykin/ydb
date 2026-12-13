@@ -20,6 +20,7 @@ YQL_LAST_ABI_VERSION()
 
 SRCS(
     ut_base.cpp
+    ut_checksum_operation.cpp
     ut_operation_registry.cpp
     ut_counters.cpp
     ut_info_types.cpp

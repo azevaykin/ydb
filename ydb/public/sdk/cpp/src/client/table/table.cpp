@@ -234,6 +234,31 @@ const TCompactionOperation::TMetadata& TCompactionOperation::Metadata() const {
     return Metadata_;
 }
 
+TChecksumOperation::TChecksumOperation(TStatus&& status, Ydb::Operations::Operation&& operation)
+    : TOperation(std::move(status), std::move(operation))
+{
+    Ydb::Table::ChecksumMetadata metadata;
+    if (GetProto().metadata().UnpackTo(&metadata)) {
+        Metadata_.Path = metadata.path();
+        Metadata_.Algorithm = metadata.algorithm();
+        if (metadata.has_bytes_processed()) {
+            Metadata_.BytesProcessed = metadata.bytes_processed();
+        }
+    }
+    Ydb::Table::ChecksumResult result;
+    if (GetProto().result().UnpackTo(&result)) {
+        Result_ = TResult{result.algorithm(), result.count(), result.hash(), result.version()};
+    }
+}
+
+const TChecksumOperation::TMetadata& TChecksumOperation::Metadata() const {
+    return Metadata_;
+}
+
+const std::optional<TChecksumOperation::TResult>& TChecksumOperation::Result() const {
+    return Result_;
+}
+
 TAnalyzeOperation::TAnalyzeOperation(TStatus &&status, Ydb::Operations::Operation &&operation)
     : TOperation(std::move(status), std::move(operation))
 {

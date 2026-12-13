@@ -230,6 +230,10 @@ public:
         return Proto->GetVersion();
     }
 
+    const Ydb::Table::ChecksumMetadata* GetChecksumTable() const {
+        return Proto->HasChecksumTable() ? &Proto->GetChecksumTable() : nullptr;
+    }
+
     size_t ResultsSize() const {
         return Proto->ResultsSize();
     }

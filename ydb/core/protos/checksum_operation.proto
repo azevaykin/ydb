@@ -1,0 +1,82 @@
+import "ydb/core/scheme/protos/pathid.proto";
+import "ydb/library/actors/protos/actors.proto";
+import "ydb/public/api/protos/annotations/sensitive.proto";
+import "ydb/public/api/protos/ydb_issue_message.proto";
+import "ydb/public/api/protos/ydb_status_codes.proto";
+import "ydb/public/api/protos/ydb_table.proto";
+
+package NKikimrChecksum;
+option java_package = "ru.yandex.kikimr.proto";
+
+message TOperation {
+    optional bytes OperationId = 1;
+    optional uint64 CreateTimeUs = 2;
+    optional uint64 EndTimeUs = 3;
+    optional Ydb.StatusIds.StatusCode Status = 4;
+    repeated Ydb.Issue.IssueMessage Issues = 5;
+    optional Ydb.Table.ChecksumMetadata Checksum = 6;
+    optional Ydb.Table.ChecksumResult Result = 7;
+    optional bool CancelRequested = 8;
+}
+
+message TStoredOperation {
+    optional TOperation Operation = 1;
+    optional string OwnerSID = 3;
+    optional NActorsProto.TActorId Worker = 4;
+    optional uint64 ExpiresAtUs = 5;
+    optional NKikimrProto.TPathID DomainPathId = 6;
+    optional string TenantName = 7;
+    optional uint64 RecoveryCookie = 8 [(Ydb.sensitive) = true];
+}
+
+message TStartRequest {
+    optional bytes OperationId = 1;
+    optional string DatabaseName = 2;
+    optional bytes UserToken = 3 [(Ydb.sensitive) = true];
+    optional string Path = 4;
+    optional string Algorithm = 5;
+    optional string TenantName = 6;
+}
+
+message TUpdateRequest {
+    optional bytes OperationId = 1;
+    optional uint64 BytesProcessed = 3;
+    optional Ydb.StatusIds.StatusCode Status = 4;
+    repeated Ydb.Issue.IssueMessage Issues = 5;
+    optional Ydb.Table.ChecksumResult Result = 6;
+    optional uint64 RecoveryCookie = 7 [(Ydb.sensitive) = true];
+}
+
+message TRecoverRequest {
+    optional bytes OperationId = 1;
+    optional uint64 SchemeShardId = 2;
+    optional string DatabaseName = 3;
+    optional string OwnerSID = 4;
+    optional bool CancelRequested = 6;
+    optional uint64 RecoveryCookie = 7 [(Ydb.sensitive) = true];
+}
+
+message TOperationRequest {
+    enum EAction {
+        UNSPECIFIED = 0;
+        GET = 1;
+        LIST = 2;
+        CANCEL = 3;
+        FORGET = 4;
+    }
+
+    optional string DatabaseName = 1;
+    optional bytes UserToken = 2 [(Ydb.sensitive) = true];
+    optional bytes OperationId = 3;
+    optional EAction Action = 5;
+    optional uint64 PageSize = 6;
+    optional string PageToken = 7;
+}
+
+message TResponse {
+    optional Ydb.StatusIds.StatusCode Status = 1;
+    repeated Ydb.Issue.IssueMessage Issues = 2;
+    optional TOperation Operation = 3;
+    repeated TOperation Entries = 4;
+    optional string NextPageToken = 5;
+}

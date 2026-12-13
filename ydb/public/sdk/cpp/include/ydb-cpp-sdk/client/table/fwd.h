@@ -67,6 +67,7 @@ struct TReplicationPolicy;
 class TBuildIndexOperation;
 class TCompactionOperation;
 class TAnalyzeOperation;
+class TChecksumOperation;
 
 class TTtlDeleteAction;
 class TTtlEvictToExternalStorageAction;

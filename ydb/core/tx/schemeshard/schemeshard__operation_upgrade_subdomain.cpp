@@ -1080,6 +1080,13 @@ public:
 
         auto pathId = path.Base()->PathId;
 
+        for (const auto& [_, stored] : context.SS->ChecksumOperations) {
+            if (TPathId::FromProto(stored.GetDomainPathId()) == pathId && !stored.GetOperation().HasEndTimeUs()) {
+                result->SetError(NKikimrScheme::StatusMultipleModifications, "A checksum operation is running in this database");
+                return result;
+            }
+        }
+
         Y_ABORT_UNLESS(context.SS->SubDomains.contains(pathId));
         TSubDomainInfo::TPtr subDomain = context.SS->SubDomains.at(pathId);
         if (!subDomain->IsSupportTransactions()) {

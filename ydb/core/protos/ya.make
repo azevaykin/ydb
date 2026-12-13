@@ -37,6 +37,7 @@ SRCS(
     bridge_storage.proto
     change_exchange.proto
     channel_purpose.proto
+    checksum_operation.proto
     cms.proto
     cluster_state_info.proto
     compaction.proto

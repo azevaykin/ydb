@@ -12,6 +12,10 @@ namespace NKikimrForcedCompaction {
     class TForcedCompaction;
 }
 
+namespace NKikimrChecksum {
+    class TOperation;
+}
+
 namespace NKikimrAnalyzeOp {
     class TAnalyzeOperation;
 }
@@ -39,6 +43,7 @@ Ydb::TOperationId ToOperationId(const NKikimrAnalyzeOp::TAnalyzeOperation& op);
 Ydb::TOperationId ToOperationId(const NKikimrSetColumnConstraint::TSetColumnConstraint& constraint);
 void ToOperation(const NKikimrIndexBuilder::TIndexBuild& build, Ydb::Operations::Operation* operation);
 void ToOperation(const NKikimrForcedCompaction::TForcedCompaction& build, Ydb::Operations::Operation* operation);
+void ToOperation(const NKikimrChecksum::TOperation& op, Ydb::Operations::Operation* operation);
 void ToOperation(const NKikimrAnalyzeOp::TAnalyzeOperation& op, Ydb::Operations::Operation* operation);
 void ToOperation(const NKikimrSetColumnConstraint::TSetColumnConstraint& constraint, Ydb::Operations::Operation* operation);
 bool TryGetId(const NOperationId::TOperationId& operationId, ui64& id);

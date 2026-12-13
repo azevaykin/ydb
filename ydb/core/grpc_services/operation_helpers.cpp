@@ -16,6 +16,7 @@
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/protos/forced_compaction.pb.h>
 #include <ydb/core/protos/analyze_operation.pb.h>
+#include <ydb/core/protos/checksum_operation.pb.h>
 #include <ydb/core/protos/set_column_constraint.pb.h>
 #include <ydb/core/util/ulid.h>
 
@@ -23,6 +24,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/operation_id/operation_id.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+
+#include <google/protobuf/util/time_util.h>
 
 namespace NKikimr {
 namespace NGRpcService {
@@ -144,6 +147,25 @@ Ydb::TOperationId ToOperationId(const NKikimrAnalyzeOp::TAnalyzeOperation& op) {
         NOperationId::AddOptionalValue(operationId, "id", TString());
     }
     return operationId;
+}
+
+void ToOperation(const NKikimrChecksum::TOperation& op, Ydb::Operations::Operation* operation) {
+    using google::protobuf::util::TimeUtil;
+    Ydb::TOperationId id;
+    id.SetKind(Ydb::TOperationId::CHECKSUM);
+    NOperationId::AddOptionalValue(id, "id", TULID::FromBinary(op.GetOperationId()).ToString());
+    operation->set_id(NOperationId::ProtoToString(id));
+    *operation->mutable_create_time() = TimeUtil::MicrosecondsToTimestamp(op.GetCreateTimeUs());
+    operation->mutable_metadata()->PackFrom(op.GetChecksum());
+    operation->set_ready(op.HasEndTimeUs());
+    if (op.HasEndTimeUs()) {
+        *operation->mutable_end_time() = TimeUtil::MicrosecondsToTimestamp(op.GetEndTimeUs());
+        operation->set_status(op.GetStatus());
+        operation->mutable_issues()->CopyFrom(op.GetIssues());
+        if (op.GetStatus() == Ydb::StatusIds::SUCCESS && op.HasResult()) {
+            operation->mutable_result()->PackFrom(op.GetResult());
+        }
+    }
 }
 
 void ToOperation(const NKikimrAnalyzeOp::TAnalyzeOperation& op, Ydb::Operations::Operation* operation) {

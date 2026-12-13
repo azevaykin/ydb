@@ -186,6 +186,17 @@ TExprNode::TPtr RewriteChecksumTable(
         }
     }
     settings = RemoveSetting(*RemoveSetting(*settings, "algorithm", ctx), "systemcolumnprefixes", ctx);
+    if (!publishOption && session.Query().StandaloneChecksum.GetOrElse(false) && session.Query().PreparingQuery) {
+        TKikimrKey key(ctx);
+        if (!key.Extract(*input->Child(2))) {
+            return nullptr;
+        }
+        if (key.GetKeyType() == TKikimrKey::Type::Table) {
+            auto* metadata = session.Query().PreparingQuery->MutableChecksumTable();
+            metadata->set_path(key.GetTablePath());
+            metadata->set_algorithm(TString(algorithm));
+        }
+    }
     auto read = ctx.NewCallable(pos, "Read!", {
         input->ChildPtr(0), input->ChildPtr(1), input->ChildPtr(2), ctx.NewCallable(pos, "Void", {}), settings
     });

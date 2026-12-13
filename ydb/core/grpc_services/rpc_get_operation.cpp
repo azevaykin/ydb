@@ -21,6 +21,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_backup.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
+#include <ydb/core/tx/schemeshard/schemeshard_checksum.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export.h>
 #include <ydb/core/tx/schemeshard/schemeshard_forced_compaction.h>
 #include <ydb/core/tx/schemeshard/schemeshard_import.h>
@@ -75,6 +76,8 @@ class TGetOperationRPC
             return "[GetForcedCompaction]";
         case TOperationId::FULL_BACKUP:
             return "[GetFullBackup]";
+        case TOperationId::CHECKSUM:
+            return "[GetChecksum]";
         case TOperationId::ANALYZE:
             return "[GetAnalyze]";
         case TOperationId::SET_NOT_NULL:
@@ -102,6 +105,9 @@ class TGetOperationRPC
             return new NSchemeShard::TEvForcedCompaction::TEvGetRequest(GetDatabaseName(), RawOperationId_);
         case TOperationId::FULL_BACKUP:
             return new NSchemeShard::TEvBackup::TEvGetFullBackupRequest(GetDatabaseName(), RawOperationId_);
+        case TOperationId::CHECKSUM:
+            return new NSchemeShard::TEvChecksum::TEvOperationRequest(
+                NKikimrChecksum::TOperationRequest::GET, GetDatabaseName(), Request->GetSerializedToken(), BinaryOperationId_);
         case TOperationId::SET_NOT_NULL:
             return new NSchemeShard::TEvSetColumnConstraint::TEvGetRequest(GetDatabaseName(), RawOperationId_);
         case TOperationId::REASSIGN_TABLETS:
@@ -186,7 +192,7 @@ class TGetOperationRPC
         config.RetryPolicy = {.RetryLimitCount = 3};
         SAPipeClient_ = RegisterWithSameMailbox(NTabletPipe::CreateClient(SelfId(), saTabletId, config));
         NTabletPipe::SendData(SelfId(), SAPipeClient_,
-            new NStat::TEvStatistics::TEvAnalyzeOpGetRequest(GetDatabaseName(), AnalyzeOperationId_));
+            new NStat::TEvStatistics::TEvAnalyzeOpGetRequest(GetDatabaseName(), BinaryOperationId_));
     }
 
     void Handle(NStat::TEvStatistics::TEvAnalyzeOpGetResponse::TPtr& ev, const TActorContext& ctx) {
@@ -235,11 +241,17 @@ public:
                 }
                 ResolveDatabase();
                 break;
+            case TOperationId::CHECKSUM:
+                if (!TryGetUlidId(OperationId_, BinaryOperationId_)) {
+                    return ReplyWithStatus(StatusIds::BAD_REQUEST);
+                }
+                ResolveDatabase(NACLib::ConnectDatabase);
+                break;
             case TOperationId::ANALYZE:
                 if (!AppData()->FeatureFlags.GetEnableAnalyzeLongRunningOperation()) {
                     return ReplyWithStatus(StatusIds::UNSUPPORTED);
                 }
-                if (!TryGetUlidId(OperationId_, AnalyzeOperationId_)) {
+                if (!TryGetUlidId(OperationId_, BinaryOperationId_)) {
                     return ReplyWithStatus(StatusIds::BAD_REQUEST);
                 }
                 ResolveStatisticsAggregatorForAnalyze();
@@ -275,6 +287,7 @@ public:
             HFunc(NSchemeShard::TEvIndexBuilder::TEvGetResponse, Handle);
             HFunc(NSchemeShard::TEvForcedCompaction::TEvGetResponse, Handle);
             HFunc(NSchemeShard::TEvSetColumnConstraint::TEvGetResponse, Handle);
+            HFunc(NSchemeShard::TEvChecksum::TEvResponse, Handle);
             HFunc(NHive::TEvReassignTablets::TEvGetResponse, Handle);
             HFunc(NKqp::TEvGetScriptExecutionOperationResponse, Handle);
             HFunc(NSchemeShard::TEvBackup::TEvGetIncrementalBackupResponse, Handle);
@@ -443,6 +456,16 @@ private:
         }
     }
 
+    void Handle(NSchemeShard::TEvChecksum::TEvResponse::TPtr& ev, const TActorContext& ctx) {
+        const auto& record = ev->Get()->Record;
+        if (record.GetStatus() != StatusIds::SUCCESS) {
+            return ReplyWithError(record.GetStatus(), record.GetIssues(), ctx);
+        }
+        TEvGetOperationRequest::TResponse response;
+        ::NKikimr::NGRpcService::ToOperation(record.GetOperation(), response.mutable_operation());
+        Reply(response, ctx);
+    }
+
     void Handle(NSchemeShard::TEvSetColumnConstraint::TEvGetResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
 
@@ -589,7 +612,7 @@ private:
     TOperationId OperationId_;
     ui64 RawOperationId_ = 0;
     ui64 HiveGeneration_ = 0;
-    TString AnalyzeOperationId_;   // 16-byte binary ULID for ANALYZE ops
+    TString BinaryOperationId_;   // 16-byte binary ULID
     TActorId PipeActorId_;
     TActorId SAPipeClient_;
 

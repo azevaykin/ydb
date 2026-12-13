@@ -1,3 +1,4 @@
+* Added `ydb operation list checksum` and checksum results in `ydb operation get`.
 * `ydb admin cluster config replace --dry-run` now validates a main cluster configuration without asking for confirmation.
 * Added `ydb -y admin cluster bridge set-s3-keys --pile <name> --from-stdin` to install or rotate a backup pile’s S3 keys.
 * `ydb scheme describe` shows the schema sync section of an asynchronous replication: last round, object count, objects that are not active with their kind (table or topic) and paths that are not replicated.

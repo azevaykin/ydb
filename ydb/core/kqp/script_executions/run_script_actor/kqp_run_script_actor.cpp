@@ -77,6 +77,8 @@ public:
         , QueryRequest(CreateQueryRequest(request, settings, queryServiceConfig))
         , QueryServiceConfig(std::move(queryServiceConfig))
         , TraceId(std::move(settings.TraceId))
+        , ChecksumParentSessionId(std::move(settings.ChecksumParentSessionId))
+        , ChecksumPoolDeadline(settings.ChecksumPoolDeadline)
     {
     }
 
@@ -159,6 +161,11 @@ private:
             return;
         }
 
+        // A delayed metadata commit must not launch a scan after the registration window closed.
+        if (Ctx->LeaseGeneration == 1 && ChecksumScriptStartExpired(Ctx->UserRequestContext->CurrentExecutionId, TActivationContext::Now())) {
+            return Finish(Ydb::StatusIds::TIMEOUT, "Checksum submission expired");
+        }
+
         YDB_LOG_INFO_CTX(TActivationContext::AsActorContext(), "Script execution metadata saved, creating new session",
             {"logPrefix", LogPrefix()});
         Become(&TThis::StateFuncInitialize);
@@ -169,6 +176,7 @@ private:
             {"scriptLeaseWatcherActor", ScriptLeaseWatcherActor.Id});
 
         auto ev = std::make_unique<TEvKqp::TEvCreateSessionRequest>();
+        ev->ChecksumParentSessionId = ChecksumParentSessionId;
         ev->Record.SetTraceId(Ctx->UserRequestContext->TraceId);
         ev->Record.MutableRequest()->SetDatabase(Ctx->UserRequestContext->Database);
         Send(MakeKqpProxyID(SelfId().NodeId()), ev.release());
@@ -256,6 +264,13 @@ private:
             return;
         }
 
+        if (ChecksumPoolDeadline != TInstant::Max()) {
+            const auto now = TActivationContext::Now();
+            if (now >= ChecksumPoolDeadline) {
+                return Finish(Ydb::StatusIds::CANCELLED, "Checksum resource pool deadline expired");
+            }
+            QueryRequest->Record.MutableRequest()->SetCancelAfterMs(Max<ui64>(1, (ChecksumPoolDeadline - now).MilliSeconds()));
+        }
         Become(&TThis::StateFuncExecute);
 
         const auto& physicalGraph = QueryRequest->GetQueryPhysicalGraph();
@@ -488,6 +503,8 @@ private:
     std::unique_ptr<TEvKqp::TEvQueryRequest> QueryRequest;
     const NKikimrConfig::TQueryServiceConfig QueryServiceConfig;
     const NWilson::TTraceId TraceId;
+    const TString ChecksumParentSessionId;
+    const TInstant ChecksumPoolDeadline;
     TFinishInfo FinishInfo;
     TExecutionInfo ExecutionInfo;
     TSessionState SessionState;

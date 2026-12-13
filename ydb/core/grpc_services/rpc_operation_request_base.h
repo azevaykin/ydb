@@ -56,7 +56,7 @@ protected:
         ResolveDatabase();
     }
 
-    void ResolveDatabase() {
+    void ResolveDatabase(ui32 access = 0) {
         YDB_LOG_DEBUG_COMP(NKikimrServices::TX_PROXY, "Resolve database",
             {"logPrefix", GetLogPrefix()},
             {"selfId", this->SelfId()},
@@ -69,6 +69,7 @@ protected:
         auto& entry = request->ResultSet.emplace_back();
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.Path = NKikimr::SplitPath(this->GetDatabaseName());
+        entry.Access = access ? access : GetRequiredAccessRights();
 
         this->Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
     }
@@ -105,7 +106,7 @@ protected:
             }
         }
 
-        if (!this->CheckAccess(CanonizePath(entry.Path), entry.SecurityObject, GetRequiredAccessRights())) {
+        if (!this->CheckAccess(CanonizePath(entry.Path), entry.SecurityObject, entry.Access)) {
             return;
         }
 

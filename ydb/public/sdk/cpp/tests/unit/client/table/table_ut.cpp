@@ -240,6 +240,39 @@ namespace {
 
 } // namespace <anonymous>
 
+TEST(TableTest, ChecksumOperationResult) {
+    Ydb::Operations::Operation operation;
+    operation.set_id("ydb://checksum/18?id=01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    Ydb::Table::ChecksumMetadata metadata;
+    metadata.set_algorithm("CityHash64");
+    metadata.set_path("/Root/items");
+    operation.mutable_metadata()->PackFrom(metadata);
+    NTable::TChecksumOperation running(TStatus(EStatus::SUCCESS, {}), Ydb::Operations::Operation(operation));
+    EXPECT_FALSE(running.Ready());
+    EXPECT_EQ(running.Metadata().Path, "/Root/items");
+    EXPECT_FALSE(running.Metadata().BytesProcessed);
+    EXPECT_FALSE(running.Result());
+
+    metadata.set_bytes_processed(0);
+    operation.mutable_metadata()->PackFrom(metadata);
+    operation.set_ready(true);
+    operation.set_status(Ydb::StatusIds::SUCCESS);
+    Ydb::Table::ChecksumResult digest;
+    digest.set_algorithm("CityHash64");
+    digest.set_count(0);
+    digest.set_hash("0000000000000000");
+    digest.set_version(1);
+    operation.mutable_result()->PackFrom(digest);
+    NTable::TChecksumOperation done(TStatus(EStatus::SUCCESS, {}), std::move(operation));
+    EXPECT_TRUE(done.Ready());
+    EXPECT_EQ(done.Metadata().BytesProcessed, 0u);
+    ASSERT_TRUE(done.Result());
+    EXPECT_EQ(done.Result()->Algorithm, "CityHash64");
+    EXPECT_EQ(done.Result()->Count, 0u);
+    EXPECT_EQ(done.Result()->Hash, "0000000000000000");
+    EXPECT_EQ(done.Result()->Version, 1u);
+}
+
 TEST(TableTest, ColumnFamilyCompressionRoundTrip) {
     using NTable::EColumnFamilyCompression;
     const std::pair<EColumnFamilyCompression, Ydb::Table::ColumnFamily::Compression> codecs[] = {

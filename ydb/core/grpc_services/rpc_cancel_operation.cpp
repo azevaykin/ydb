@@ -12,6 +12,7 @@
 #include <ydb/core/grpc_services/rpc_common/rpc_common.h>
 #include <ydb/core/statistics/events.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
+#include <ydb/core/tx/schemeshard/schemeshard_checksum.h>
 #include <ydb/core/tx/schemeshard/schemeshard_export.h>
 #include <ydb/core/tx/schemeshard/schemeshard_forced_compaction.h>
 #include <ydb/core/tx/schemeshard/schemeshard_import.h>
@@ -53,6 +54,8 @@ class TCancelOperationRPC: public TRpcOperationRequestActor<TCancelOperationRPC,
             return "[CancelBackupCollectionRestore]";
         case TOperationId::COMPACTION:
             return "[CancelForcedCompaction]";
+        case TOperationId::CHECKSUM:
+            return "[CancelChecksum]";
         case TOperationId::ANALYZE:
             return "[CancelAnalyze]";
         case TOperationId::SET_NOT_NULL:
@@ -79,6 +82,9 @@ class TCancelOperationRPC: public TRpcOperationRequestActor<TCancelOperationRPC,
             return new TEvIndexBuilder::TEvCancelRequest(TxId, GetDatabaseName(), RawOperationId);
         case TOperationId::COMPACTION:
             return new TEvForcedCompaction::TEvCancelRequest(TxId, GetDatabaseName(), RawOperationId);
+        case TOperationId::CHECKSUM:
+            return new TEvChecksum::TEvOperationRequest(
+                TEvChecksum::TOperationRequest::CANCEL, GetDatabaseName(), Request->GetSerializedToken(), BinaryOperationId_);
         case TOperationId::SET_NOT_NULL:
             return new TEvSetColumnConstraint::TEvCancelRequest(TxId, GetDatabaseName(), RawOperationId);
         case TOperationId::REASSIGN_TABLETS:
@@ -165,10 +171,11 @@ class TCancelOperationRPC: public TRpcOperationRequestActor<TCancelOperationRPC,
         config.RetryPolicy = {.RetryLimitCount = 3};
         SAPipeClient_ = RegisterWithSameMailbox(NTabletPipe::CreateClient(SelfId(), saTabletId, config));
         NTabletPipe::SendData(SelfId(), SAPipeClient_,
-            new NStat::TEvStatistics::TEvAnalyzeOpCancelRequest(GetDatabaseName(), AnalyzeOperationId_));
+            new NStat::TEvStatistics::TEvAnalyzeOpCancelRequest(GetDatabaseName(), BinaryOperationId_));
     }
 
-    void Handle(NStat::TEvStatistics::TEvAnalyzeOpCancelResponse::TPtr& ev) {
+    template<typename TEventPtr>
+    void Handle(TEventPtr& ev) {
         const auto& record = ev->Get()->Record;
         Reply(record.GetStatus(), record.GetIssues());
     }
@@ -264,12 +271,18 @@ public:
                 }
                 break;
 
+            case TOperationId::CHECKSUM:
+                if (!TryGetUlidId(OperationId, BinaryOperationId_)) {
+                    return Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Unable to extract checksum operation id");
+                }
+                ResolveDatabase(NACLib::ConnectDatabase);
+                break;
             case TOperationId::ANALYZE:
                 if (!AppData()->FeatureFlags.GetEnableAnalyzeLongRunningOperation()) {
                     return Reply(StatusIds::UNSUPPORTED, TIssuesIds::DEFAULT_ERROR,
                         "ANALYZE long-running operation is disabled");
                 }
-                if (!TryGetUlidId(OperationId, AnalyzeOperationId_)) {
+                if (!TryGetUlidId(OperationId, BinaryOperationId_)) {
                     return Reply(StatusIds::BAD_REQUEST, TIssuesIds::DEFAULT_ERROR, "Unable to extract operation id");
                 }
                 ResolveStatisticsAggregatorForCancel();
@@ -318,6 +331,7 @@ public:
             hFunc(TEvIndexBuilder::TEvCancelResponse, Handle);
             hFunc(TEvForcedCompaction::TEvCancelResponse, Handle);
             hFunc(TEvSetColumnConstraint::TEvCancelResponse, Handle);
+            hFunc(NSchemeShard::TEvChecksum::TEvResponse, Handle);
             hFunc(TEvReassignTablets::TEvCancelResponse, Handle);
             hFunc(NKqp::TEvCancelScriptExecutionOperationResponse, Handle);
             hFunc(NStat::TEvStatistics::TEvAnalyzeOpCancelResponse, Handle);
@@ -362,7 +376,7 @@ private:
     TOperationId OperationId;
     ui64 RawOperationId = 0;
     ui64 HiveGeneration = 0;
-    TString AnalyzeOperationId_;
+    TString BinaryOperationId_;
     TActorId SAPipeClient_;
 
     static constexpr ui64 SANav1Cookie = 100;

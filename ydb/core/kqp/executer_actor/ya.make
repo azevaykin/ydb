@@ -1,6 +1,7 @@
 LIBRARY()
 
 SRCS(
+    kqp_checksum.cpp
     kqp_data_executer.cpp
     kqp_executer_impl.cpp
     kqp_executer_stats.cpp
@@ -42,6 +43,7 @@ PEERDIR(
     ydb/core/kqp/query_compiler
     ydb/core/kqp/rm_service
     ydb/core/kqp/runtime/scheduler
+    ydb/core/kqp/script_executions/common
     ydb/core/kqp/topics
     ydb/core/kqp/tracing
     ydb/core/protos
@@ -55,6 +57,7 @@ PEERDIR(
     ydb/library/mkql_proto
     ydb/library/mkql_proto/protos
     ydb/library/plan2svg
+    ydb/library/sql_identifier
     ydb/library/yql/dq/actors/compute
     ydb/library/yql/dq/comp_nodes
     ydb/library/yql/dq/runtime
@@ -62,6 +65,7 @@ PEERDIR(
     ydb/library/yql/providers/common/http_gateway
     ydb/library/yql/providers/pq/common
     ydb/library/yql/providers/pq/proto
+    ydb/public/sdk/cpp/src/client/result
     ydb/services/metadata/abstract
     ydb/services/udf_store/wasm
 )

@@ -38,6 +38,8 @@ struct TKqpRunScriptActorSettings {
     TDuration ResultsTtl;
     TDuration ProgressStatsPeriod;
     std::optional<TDuration> CheckpointInterval;
+    TString ChecksumParentSessionId;
+    TInstant ChecksumPoolDeadline = TInstant::Max();
     TIntrusivePtr<TKqpCounters> Counters;
     bool SaveQueryPhysicalGraph = false;
     std::optional<NKikimrKqp::TQueryPhysicalGraph> PhysicalGraph;

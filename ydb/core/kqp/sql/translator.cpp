@@ -249,17 +249,33 @@ namespace NKikimr::NKqp {
             }
         }
 
+        bool IsStandaloneChecksum(const TSQLv1ParserAST& ast) {
+            const auto& statements = ast.GetRule_sql_query().GetAlt_sql_query1().GetRule_sql_stmt_list1().GetBlock2();
+            const auto* statement = &statements.GetRule_sql_stmt1();
+            for (const auto& next : statements.GetBlock2()) {
+                if (statement->HasBlock1() || !NSQLTranslationV1::NeedUseForAllStatements(statement->GetRule_sql_stmt_core2().Alt_case())) {
+                    return false;
+                }
+                statement = &next.GetRule_sql_stmt2();
+            }
+            return !statement->HasBlock1() && statement->GetRule_sql_stmt_core2().HasAlt_sql_stmt_core74();
+        }
+
         class TKqpSqlParser final: public NSQLTranslation::IParser {
         public:
-            TKqpSqlParser(std::unique_ptr<NSQLTranslation::IParser> parser, bool ansi)
+            TKqpSqlParser(std::unique_ptr<NSQLTranslation::IParser> parser, bool ansi, TMaybe<bool>* standaloneChecksum)
                 : Parser_(std::move(parser))
                 , Ansi_(ansi)
+                , StandaloneChecksum_(standaloneChecksum)
             {
             }
 
             google::protobuf::Message* Parse(const TString& query, const TString& queryName,
                                              NAST::IErrorCollector& err, google::protobuf::Arena* arena) override {
                 auto* ast = Parser_->Parse(query, queryName, err, arena);
+                if (ast && StandaloneChecksum_ && !StandaloneChecksum_->Defined()) {
+                    *StandaloneChecksum_ = IsStandaloneChecksum(static_cast<const TSQLv1ParserAST&>(*ast));
+                }
                 if (ast && MayContainAlias(query)) {
                     // Keep the original SQL and token positions for hints and diagnostics.
                     QualifyCalls(*ast, Ansi_);
@@ -270,28 +286,32 @@ namespace NKikimr::NKqp {
         private:
             const std::unique_ptr<NSQLTranslation::IParser> Parser_;
             const bool Ansi_;
+            TMaybe<bool>* const StandaloneChecksum_;
         };
 
         class TKqpSqlParserFactory final: public NSQLTranslation::IParserFactory {
         public:
-            TKqpSqlParserFactory(NSQLTranslation::TParserFactoryPtr factory, bool ansi)
+            TKqpSqlParserFactory(NSQLTranslation::TParserFactoryPtr factory, bool ansi, TMaybe<bool>* standaloneChecksum)
                 : Factory_(std::move(factory))
                 , Ansi_(ansi)
+                , StandaloneChecksum_(standaloneChecksum)
             {
             }
 
             std::unique_ptr<NSQLTranslation::IParser> MakeParser() const override {
-                return std::make_unique<TKqpSqlParser>(Factory_->MakeParser(), Ansi_);
+                return std::make_unique<TKqpSqlParser>(Factory_->MakeParser(), Ansi_, StandaloneChecksum_);
             }
 
         private:
             const NSQLTranslation::TParserFactoryPtr Factory_;
             const bool Ansi_;
+            TMaybe<bool>* const StandaloneChecksum_;
         };
 
     } // namespace
 
-    NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias) {
+    NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias,
+                                                          TMaybe<bool>* standaloneChecksum) {
         NSQLTranslationV1::TLexers lexers;
         lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
         lexers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory();
@@ -300,8 +320,8 @@ namespace NKikimr::NKqp {
         parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory(isAmbiguityError);
         parsers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory();
         if (enableRemoteEmbedderAlias) {
-            parsers.Antlr4 = MakeIntrusive<TKqpSqlParserFactory>(std::move(parsers.Antlr4), /*ansi=*/false);
-            parsers.Antlr4Ansi = MakeIntrusive<TKqpSqlParserFactory>(std::move(parsers.Antlr4Ansi), /*ansi=*/true);
+            parsers.Antlr4 = MakeIntrusive<TKqpSqlParserFactory>(std::move(parsers.Antlr4), /*ansi=*/false, standaloneChecksum);
+            parsers.Antlr4Ansi = MakeIntrusive<TKqpSqlParserFactory>(std::move(parsers.Antlr4Ansi), /*ansi=*/true, standaloneChecksum);
         }
         return NSQLTranslationV1::MakeTranslator(lexers, parsers);
     }

@@ -1,6 +1,8 @@
 #include "kqp_query_state.h"
 
 #include <ydb/core/kqp/compile_service/kqp_compile_service.h>
+#include <ydb/core/kqp/executer_actor/kqp_checksum.h>
+#include <ydb/core/util/ulid.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_SESSION
@@ -32,6 +34,52 @@ TTxId TKqpQueryState::TQueryTxId::GetValue() {
 
 void TKqpQueryState::TQueryTxId::Reset() {
     Id.Clear();
+}
+
+std::shared_ptr<TChecksumExecution> TKqpQueryState::PrepareChecksumExecution(TULIDGenerator& ulidGen) const {
+    const auto* table = PreparedQuery->GetChecksumTable();
+    if (!table || !AppData()->FeatureFlags.GetEnableChecksumTable() || !IsExecuteAction(GetAction())
+        || IsInternalCall() || IsSplitted()
+        || RequestEv->GetMvccVersion() || HasTopicOperations() || HasKafkaApiOperations()
+        || HasDeferredPublication() || PreparedQuery->HasTempTables(TempTablesState, true)
+        || (HasTxControl() && !(GetTxControl().has_begin_tx() && GetTxControl().commit_tx()))) {
+        return {};
+    }
+    switch (GetType()) {
+        case NKikimrKqp::QUERY_TYPE_SQL_DML:
+        case NKikimrKqp::QUERY_TYPE_SQL_SCAN:
+        case NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY:
+        case NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY:
+        case NKikimrKqp::QUERY_TYPE_PREPARED_DML:
+            break;
+        default:
+            return {};
+    }
+
+    const auto& plan = PreparedQuery->GetPhysicalQuery();
+    if (plan.ResultBindingsSize() != 1) {
+        return {};
+    }
+    const auto& binding = plan.GetResultBindings(0).GetTxResultBinding();
+    if (binding.GetTxIndex() + 1 != plan.TransactionsSize() || binding.GetResultIndex() != 0) {
+        return {};
+    }
+
+    auto checksum = std::make_shared<TChecksumExecution>();
+    checksum->Start.SetOperationId(ulidGen.Next(TActivationContext::Now()).ToBinary());
+    checksum->Start.SetDatabaseName(Database);
+    checksum->Start.SetPath(table->path());
+    checksum->Start.SetAlgorithm(table->algorithm());
+    if (UserToken) {
+        checksum->Start.SetUserToken(UserToken->GetSerializedToken());
+    }
+    if (IsStreamResult()) {
+        checksum->StreamFormat = GetFormatsSettings();
+    }
+    if (UserRequestContext->PoolConfig && UserRequestContext->PoolConfig->QueryCancelAfter) {
+        checksum->PoolDeadline = PoolAdmissionAt + UserRequestContext->PoolConfig->QueryCancelAfter;
+    }
+    return checksum;
 }
 
 bool TKqpQueryState::EnsureTableVersions(const TEvTxProxySchemeCache::TEvNavigateKeySetResult& response) {

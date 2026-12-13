@@ -136,7 +136,7 @@ TExprNode::TPtr RewriteOptionPaths(const TExprNode::TPtr& node, TStringBuf tag, 
 
 TExprNode::TPtr RewriteSqlPathAliases(const TExprNode::TPtr& node, TExprContext& ctx, TStringBuf localCluster,
     const std::function<TString(TStringBuf)>& normalizePath) {
-    const bool isRead = node->IsCallable(ReadName);
+    const bool isRead = node->IsCallable(ReadName) || node->IsCallable(NNodes::TKiChecksumTable::CallableName());
     if (!isRead && !node->IsCallable(WriteName)) {
         return node;
     }
